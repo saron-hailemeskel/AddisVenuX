@@ -1,5 +1,6 @@
 const express = require("express");
 const eventController = require("../controllers/event.controller");
+const tierRoutes = require("./tier.routes");
 const validate = require("../middleware/validate");
 const {
   ORG_ROLES,
@@ -58,5 +59,8 @@ router.delete(
   validate(orgEventIdParamSchema),
   eventController.deleteEvent
 );
+
+// Nested ticket tier management: /api/organizations/:organizationId/events/:eventId/tiers
+router.use("/:eventId/tiers", tierRoutes);
 
 module.exports = router;

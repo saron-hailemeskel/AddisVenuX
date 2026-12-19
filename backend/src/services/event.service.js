@@ -196,169 +196,202 @@ const getEventById = async (eventId, userId) => {
 };
 
 const updateEvent = async (organizationId, eventId, payload) => {
-  const existingEvent = await prisma.event.findFirst({
-    where: { id: eventId, organizationId },
-    select: {
-      id: true,
-      slug: true,
-      startDateTime: true,
-      endDateTime: true,
+  return prisma.$transaction(
+    async (tx) => {
+      // Acquire an exclusive row lock scoped to both eventId and organizationId
+      // so concurrent detail updates serialize with purchases, check-ins, and
+      // lifecycle transitions.
+      const lockedRows = await tx.$queryRaw`
+        SELECT "id", "slug", "startDateTime", "endDateTime"
+        FROM "Event"
+        WHERE "id" = ${eventId} AND "organizationId" = ${organizationId}
+        FOR UPDATE
+      `;
+
+      if (lockedRows.length === 0) {
+        throw new AppError("Event not found in this organization.", 404);
+      }
+
+      const existingEvent = lockedRows[0];
+      const nextStart = payload.startDateTime || new Date(existingEvent.startDateTime);
+      const nextEnd = payload.endDateTime || new Date(existingEvent.endDateTime);
+
+      if (nextEnd <= nextStart) {
+        throw new AppError("endDateTime must be after startDateTime.", 422);
+      }
+
+      if (payload.slug && payload.slug !== existingEvent.slug) {
+        const existingSlug = await tx.event.findUnique({
+          where: { slug: payload.slug },
+          select: { id: true },
+        });
+        if (existingSlug) {
+          throw new AppError("An event with this slug already exists.", 409);
+        }
+      }
+
+      // Never allow status or organizationId updates here.
+      const data = {
+        ...(payload.title !== undefined && { title: payload.title }),
+        ...(payload.slug !== undefined && { slug: payload.slug }),
+        ...(payload.description !== undefined && { description: payload.description }),
+        ...(payload.category !== undefined && { category: payload.category }),
+        ...(payload.venueName !== undefined && { venueName: payload.venueName }),
+        ...(payload.address !== undefined && { address: payload.address }),
+        ...(payload.city !== undefined && { city: payload.city }),
+        ...(payload.bannerUrl !== undefined && { bannerUrl: payload.bannerUrl }),
+        ...(payload.startDateTime !== undefined && { startDateTime: payload.startDateTime }),
+        ...(payload.endDateTime !== undefined && { endDateTime: payload.endDateTime }),
+      };
+
+      if (Object.keys(data).length === 0) {
+        throw new AppError("No valid fields provided for update.", 400);
+      }
+
+      return tx.event.update({
+        where: { id: existingEvent.id },
+        data,
+        select: ORG_EVENT_SELECT,
+      });
     },
-  });
-
-  if (!existingEvent) {
-    throw new AppError("Event not found in this organization.", 404);
-  }
-
-  const nextStart = payload.startDateTime || existingEvent.startDateTime;
-  const nextEnd = payload.endDateTime || existingEvent.endDateTime;
-
-  if (nextEnd <= nextStart) {
-    throw new AppError("endDateTime must be after startDateTime.", 422);
-  }
-
-  if (payload.slug && payload.slug !== existingEvent.slug) {
-    const existingSlug = await prisma.event.findUnique({
-      where: { slug: payload.slug },
-      select: { id: true },
-    });
-    if (existingSlug) {
-      throw new AppError("An event with this slug already exists.", 409);
+    {
+      maxWait: 10000,
+      timeout: 10000,
     }
-  }
-
-  // Never allow status or organizationId updates here.
-  const data = {
-    ...(payload.title !== undefined && { title: payload.title }),
-    ...(payload.slug !== undefined && { slug: payload.slug }),
-    ...(payload.description !== undefined && { description: payload.description }),
-    ...(payload.category !== undefined && { category: payload.category }),
-    ...(payload.venueName !== undefined && { venueName: payload.venueName }),
-    ...(payload.address !== undefined && { address: payload.address }),
-    ...(payload.city !== undefined && { city: payload.city }),
-    ...(payload.bannerUrl !== undefined && { bannerUrl: payload.bannerUrl }),
-    ...(payload.startDateTime !== undefined && { startDateTime: payload.startDateTime }),
-    ...(payload.endDateTime !== undefined && { endDateTime: payload.endDateTime }),
-  };
-
-  if (Object.keys(data).length === 0) {
-    throw new AppError("No valid fields provided for update.", 400);
-  }
-
-  return prisma.event.update({
-    where: { id: existingEvent.id },
-    data,
-    select: ORG_EVENT_SELECT,
-  });
+  );
 };
 
 const updateEventStatus = async (organizationId, eventId, nextStatus) => {
-  const existingEvent = await prisma.event.findFirst({
-    where: { id: eventId, organizationId },
-    select: {
-      id: true,
-      title: true,
-      category: true,
-      venueName: true,
-      startDateTime: true,
-      endDateTime: true,
-      status: true,
+  return prisma.$transaction(
+    async (tx) => {
+      // Acquire an exclusive row lock scoped to both eventId and organizationId.
+      // This serializes lifecycle transitions (e.g. cancellation) with concurrent
+      // purchases and check-ins holding Event FOR SHARE locks.
+      const lockedRows = await tx.$queryRaw`
+        SELECT "id", "title", "category", "venueName",
+               "startDateTime", "endDateTime", "status"::text AS "status"
+        FROM "Event"
+        WHERE "id" = ${eventId} AND "organizationId" = ${organizationId}
+        FOR UPDATE
+      `;
+
+      if (lockedRows.length === 0) {
+        throw new AppError("Event not found in this organization.", 404);
+      }
+
+      const existingEvent = lockedRows[0];
+
+      if (existingEvent.status === nextStatus) {
+        throw new AppError(`Event is already in ${nextStatus} status.`, 409);
+      }
+
+      const allowedNextStatuses = ALLOWED_EVENT_TRANSITIONS[existingEvent.status] || [];
+      if (!allowedNextStatuses.includes(nextStatus)) {
+        throw new AppError(
+          `Invalid status transition from ${existingEvent.status} to ${nextStatus}.`,
+          409
+        );
+      }
+
+      // Consistency checks before publishing
+      if (nextStatus === "PUBLISHED") {
+        if (
+          !existingEvent.title ||
+          !existingEvent.category ||
+          !existingEvent.venueName ||
+          !existingEvent.startDateTime ||
+          !existingEvent.endDateTime
+        ) {
+          throw new AppError(
+            "Event is missing required fields and cannot be published.",
+            422
+          );
+        }
+
+        const eventStart = new Date(existingEvent.startDateTime);
+        const eventEnd = new Date(existingEvent.endDateTime);
+
+        if (eventEnd <= eventStart) {
+          throw new AppError(
+            "Event endDateTime must be after startDateTime before publishing.",
+            422
+          );
+        }
+
+        const timeRows = await tx.$queryRaw`SELECT clock_timestamp() AS "dbNow"`;
+        const dbNow = new Date(timeRows[0].dbNow);
+
+        if (eventEnd <= dbNow) {
+          throw new AppError(
+            "Cannot publish an event that has already ended.",
+            422
+          );
+        }
+      }
+
+      return tx.event.update({
+        where: { id: existingEvent.id },
+        data: { status: nextStatus },
+        select: ORG_EVENT_SELECT,
+      });
     },
-  });
-
-  if (!existingEvent) {
-    throw new AppError("Event not found in this organization.", 404);
-  }
-
-  if (existingEvent.status === nextStatus) {
-    throw new AppError(`Event is already in ${nextStatus} status.`, 409);
-  }
-
-  const allowedNextStatuses = ALLOWED_EVENT_TRANSITIONS[existingEvent.status] || [];
-  if (!allowedNextStatuses.includes(nextStatus)) {
-    throw new AppError(
-      `Invalid status transition from ${existingEvent.status} to ${nextStatus}.`,
-      409
-    );
-  }
-
-  // Consistency checks before publishing
-  if (nextStatus === "PUBLISHED") {
-    if (
-      !existingEvent.title ||
-      !existingEvent.category ||
-      !existingEvent.venueName ||
-      !existingEvent.startDateTime ||
-      !existingEvent.endDateTime
-    ) {
-      throw new AppError(
-        "Event is missing required fields and cannot be published.",
-        422
-      );
+    {
+      maxWait: 10000,
+      timeout: 10000,
     }
-
-    if (existingEvent.endDateTime <= existingEvent.startDateTime) {
-      throw new AppError(
-        "Event endDateTime must be after startDateTime before publishing.",
-        422
-      );
-    }
-
-    if (existingEvent.endDateTime <= new Date()) {
-      throw new AppError(
-        "Cannot publish an event that has already ended.",
-        422
-      );
-    }
-  }
-
-  return prisma.event.update({
-    where: { id: existingEvent.id },
-    data: { status: nextStatus },
-    select: ORG_EVENT_SELECT,
-  });
+  );
 };
 
 const deleteEvent = async (organizationId, eventId) => {
-  return prisma.$transaction(async (tx) => {
-    const existingEvent = await tx.event.findFirst({
-      where: { id: eventId, organizationId },
-      select: {
-        id: true,
-        status: true,
-        _count: {
-          select: {
-            orders: true,
-            tickets: true,
-          },
-        },
-      },
-    });
+  return prisma.$transaction(
+    async (tx) => {
+      // Acquire an exclusive row lock on Event first (matching the global lock
+      // hierarchy: Event -> dependent records), scoped to both eventId and
+      // organizationId. This prevents a concurrent purchase holding Event
+      // FOR SHARE from creating orders/tickets between the count check and delete.
+      const lockedRows = await tx.$queryRaw`
+        SELECT "id", "status"::text AS "status"
+        FROM "Event"
+        WHERE "id" = ${eventId} AND "organizationId" = ${organizationId}
+        FOR UPDATE
+      `;
 
-    if (!existingEvent) {
-      throw new AppError("Event not found in this organization.", 404);
+      if (lockedRows.length === 0) {
+        throw new AppError("Event not found in this organization.", 404);
+      }
+
+      const existingEvent = lockedRows[0];
+
+      const [orderCount, ticketCount] = await Promise.all([
+        tx.order.count({ where: { eventId: existingEvent.id } }),
+        tx.ticket.count({ where: { eventId: existingEvent.id } }),
+      ]);
+
+      if (orderCount > 0 || ticketCount > 0) {
+        throw new AppError(
+          "Cannot delete an event with existing orders or tickets. Cancel the event instead to preserve historical records.",
+          409
+        );
+      }
+
+      if (existingEvent.status === "COMPLETED") {
+        throw new AppError(
+          "Completed events cannot be deleted to preserve event history.",
+          409
+        );
+      }
+
+      await tx.event.delete({
+        where: { id: existingEvent.id },
+      });
+
+      return { deletedEventId: existingEvent.id };
+    },
+    {
+      maxWait: 10000,
+      timeout: 10000,
     }
-
-    if (existingEvent._count.orders > 0 || existingEvent._count.tickets > 0) {
-      throw new AppError(
-        "Cannot delete an event with existing orders or tickets. Cancel the event instead to preserve historical records.",
-        409
-      );
-    }
-
-    if (existingEvent.status === "COMPLETED") {
-      throw new AppError(
-        "Completed events cannot be deleted to preserve event history.",
-        409
-      );
-    }
-
-    await tx.event.delete({
-      where: { id: existingEvent.id },
-    });
-
-    return { deletedEventId: existingEvent.id };
-  });
+  );
 };
 
 const discoverPublicEvents = async (query) => {
