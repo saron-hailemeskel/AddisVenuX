@@ -1,5 +1,6 @@
 const express = require("express");
 const { sendSuccess } = require("../utils/response");
+const authRoutes = require("./auth.routes");
 
 const router = express.Router();
 
@@ -15,8 +16,10 @@ router.get("/health", (req, res) => {
   }, "AddisVenuX API is healthy and operational");
 });
 
+// Feature routers
+router.use("/auth", authRoutes);
+
 // Future sub-routers will be mounted here:
-// router.use("/auth", authRoutes);
 // router.use("/organizations", organizationRoutes);
 // router.use("/events", eventRoutes);
 // router.use("/orders", orderRoutes);

@@ -153,3 +153,219 @@ AddisVenuX provides a complete digital ticketing and event management ecosystem 
   - Moderate public event listings and flagged content.
   - Platform-wide statistics (total organizations, total events, GMV, total tickets sold).
   - Manage and inspect registered organizations and users.
+
+---
+
+## Backend Setup & Developer Guide (Phase 1)
+
+### Prerequisites
+- Node.js v20+ LTS (tested on v24.12.0)
+- PostgreSQL 14+ (tested on v18.1)
+
+### Environment Variables
+Copy `.env.example` to `.env` and configure your local values:
+
+```env
+PORT=5000
+NODE_ENV=development
+DATABASE_URL="postgresql://USER:PASSWORD@localhost:5432/addisvenux?schema=public"
+JWT_SECRET="replace-with-a-strong-random-secret"
+JWT_EXPIRES_IN="7d"
+# Optional (defaults to 10; minimum recommended is 10)
+BCRYPT_SALT_ROUNDS=10
+```
+
+> Never commit `.env` or real credentials to version control. In `production` mode (`NODE_ENV=production`), the server fails fast at startup if `DATABASE_URL` or `JWT_SECRET` is missing.
+
+### Database Configuration, Migrations & Seed
+
+1. **Install dependencies**
+   ```bash
+   npm install
+   ```
+2. **Check migration status**
+   ```bash
+   npx prisma migrate status
+   ```
+3. **Apply migrations**
+   - On a fresh database:
+     ```bash
+     npx prisma migrate deploy
+     ```
+   - When creating new schema migrations during development:
+     ```bash
+     npx prisma migrate dev --name <migration_name>
+     ```
+4. **Generate Prisma Client**
+   ```bash
+   npm run prisma:generate
+   ```
+5. **Seed sample data (fresh database only)**
+   ```bash
+   npm run db:seed
+   ```
+   > **Warning:** `prisma/seed.js` clears existing rows in all tables before inserting sample records. Do not run it against a database with data you want to keep.
+6. **Inspect data with Prisma Studio**
+   ```bash
+   npm run prisma:studio
+   ```
+
+### Running the Backend & Tests
+
+```bash
+# Development server (auto-reload with nodemon)
+npm run dev
+
+# Production server
+npm start
+
+# Run automated integration & unit tests (Node built-in test runner)
+npm test
+```
+
+---
+
+## Phase 1 API Reference
+
+Base URL (local): `http://localhost:5000/api`
+
+### Health Check
+
+#### `GET /api/health`
+Verifies that the API server is running.
+
+**Response (`200 OK`):**
+```json
+{
+  "success": true,
+  "message": "AddisVenuX API is healthy and operational",
+  "data": {
+    "status": "ok",
+    "timestamp": "2026-12-19T03:30:00.000Z",
+    "uptime": 12.345
+  }
+}
+```
+
+### Authentication
+
+> **Role Note:** Phase 1 authentication uses `PlatformRole` (`USER`, `PLATFORM_ADMIN`). Self-registration always assigns `role: "USER"` and ignores any client-supplied role fields. Tenant-scoped `OrgRole` (`OWNER`, `ADMIN`, `STAFF`) authorization is reserved for a later phase.
+
+#### `POST /api/auth/register`
+Creates a new user account, hashes the password with `bcryptjs`, and returns a safe user object with a signed JWT.
+
+- Accepts `fullName` (per `schema.prisma` and `docs/SRS.md`) or `name` (alias), plus optional `phoneNumber`.
+- Password must be 8–72 characters and include at least one uppercase letter, one lowercase letter, and one number.
+
+**Request Body:**
+```json
+{
+  "name": "Saron Hailemeskel",
+  "email": "saron@example.com",
+  "password": "StrongPassword123"
+}
+```
+
+**Response (`201 Created`):**
+```json
+{
+  "success": true,
+  "message": "User registered successfully",
+  "data": {
+    "user": {
+      "id": "uuid",
+      "fullName": "Saron Hailemeskel",
+      "email": "saron@example.com",
+      "phoneNumber": null,
+      "role": "USER",
+      "createdAt": "2026-12-19T03:30:00.000Z",
+      "updatedAt": "2026-12-19T03:30:00.000Z"
+    },
+    "token": "<jwt-token>"
+  }
+}
+```
+
+**Error Responses:**
+- `409 Conflict` — Email is already registered.
+- `422 Unprocessable Entity` — Validation failed (`errors` array lists invalid fields).
+
+#### `POST /api/auth/login`
+Authenticates an existing user and returns a signed JWT (`HS256`) containing `sub` (user ID) and `role` (`PlatformRole`).
+
+**Request Body:**
+```json
+{
+  "email": "saron@example.com",
+  "password": "StrongPassword123"
+}
+```
+
+**Response (`200 OK`):**
+```json
+{
+  "success": true,
+  "message": "Login successful",
+  "data": {
+    "user": {
+      "id": "uuid",
+      "fullName": "Saron Hailemeskel",
+      "email": "saron@example.com",
+      "phoneNumber": null,
+      "role": "USER",
+      "createdAt": "2026-12-19T03:30:00.000Z",
+      "updatedAt": "2026-12-19T03:30:00.000Z"
+    },
+    "token": "<jwt-token>"
+  }
+}
+```
+
+**Error Responses:**
+- `401 Unauthorized` — Invalid email or password.
+- `422 Unprocessable Entity` — Validation failed.
+
+#### `GET /api/auth/me`
+Returns the currently authenticated user fetched from PostgreSQL.
+
+**Headers:**
+```
+Authorization: Bearer <jwt-token>
+```
+
+**Response (`200 OK`):**
+```json
+{
+  "success": true,
+  "message": "Current user retrieved successfully",
+  "data": {
+    "user": {
+      "id": "uuid",
+      "fullName": "Saron Hailemeskel",
+      "email": "saron@example.com",
+      "phoneNumber": null,
+      "role": "USER",
+      "createdAt": "2026-12-19T03:30:00.000Z",
+      "updatedAt": "2026-12-19T03:30:00.000Z"
+    }
+  }
+}
+```
+
+**Error Responses:**
+- `401 Unauthorized` — Missing, malformed, invalid, or expired token (or deleted user).
+
+### Standard Error Format
+```json
+{
+  "success": false,
+  "message": "Human readable error description",
+  "errors": [
+    {
+      "field": "email",
+      "message": "Please provide a valid email address"
+    }
+  ]
+}
+```
+Stack traces are only included when `NODE_ENV=development`. Internal non-operational `500` error details are masked in production.

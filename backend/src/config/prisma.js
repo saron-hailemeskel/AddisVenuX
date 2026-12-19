@@ -1,7 +1,8 @@
 const { PrismaClient } = require("@prisma/client");
+const env = require("./env");
 
 const prisma = new PrismaClient({
-  log: process.env.NODE_ENV === "development" ? ["query", "error", "warn"] : ["error"],
+  log: env.NODE_ENV === "development" ? ["query", "error", "warn"] : ["error"],
 });
 
 module.exports = prisma;

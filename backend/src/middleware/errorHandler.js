@@ -15,7 +15,8 @@ const errorHandler = (err, req, res, next) => {
   // Handle Prisma unique constraint violation (code P2002)
   if (err.code === "P2002") {
     statusCode = 409;
-    const target = err.meta?.target ? err.meta.target.join(", ") : "field";
+    const rawTarget = err.meta?.target;
+    const target = Array.isArray(rawTarget) ? rawTarget.join(", ") : rawTarget || "field";
     message = `Duplicate value error: A record with that ${target} already exists`;
   }
 
@@ -33,6 +34,11 @@ const errorHandler = (err, req, res, next) => {
   if (err.name === "TokenExpiredError") {
     statusCode = 401;
     message = "Your session token has expired. Please log in again.";
+  }
+
+  // Never leak internal error details or database internals in production
+  if (process.env.NODE_ENV === "production" && !err.isOperational && statusCode === 500) {
+    message = "Internal server error";
   }
 
   // In development, log the stack trace for easy debugging
