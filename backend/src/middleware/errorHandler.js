@@ -15,9 +15,25 @@ const errorHandler = (err, req, res, next) => {
   // Handle Prisma unique constraint violation (code P2002)
   if (err.code === "P2002") {
     statusCode = 409;
-    const rawTarget = err.meta?.target;
-    const target = Array.isArray(rawTarget) ? rawTarget.join(", ") : rawTarget || "field";
-    message = `Duplicate value error: A record with that ${target} already exists`;
+    if (process.env.NODE_ENV === "production") {
+      message = "A record with that unique value already exists";
+    } else {
+      const rawTarget = err.meta?.target;
+      const target = Array.isArray(rawTarget) ? rawTarget.join(", ") : rawTarget || "field";
+      message = `Duplicate value error: A record with that ${target} already exists`;
+    }
+  }
+
+  // Handle Prisma foreign key constraint violation (code P2003)
+  if (err.code === "P2003") {
+    statusCode = 409;
+    message = "Operation conflicts with a related record constraint";
+  }
+
+  // Handle Prisma required relation violation (code P2014)
+  if (err.code === "P2014") {
+    statusCode = 409;
+    message = "Operation violates a required relationship between records";
   }
 
   // Handle Prisma record not found (code P2025)
