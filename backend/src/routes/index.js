@@ -3,6 +3,8 @@ const { sendSuccess } = require("../utils/response");
 const authRoutes = require("./auth.routes");
 const organizationRoutes = require("./organization.routes");
 const eventRoutes = require("./event.routes");
+const orderRoutes = require("./order.routes");
+const ticketRoutes = require("./ticket.routes");
 
 const router = express.Router();
 
@@ -22,9 +24,7 @@ router.get("/health", (req, res) => {
 router.use("/auth", authRoutes);
 router.use("/organizations", organizationRoutes);
 router.use("/events", eventRoutes);
-
-// Future sub-routers will be mounted here:
-// router.use("/orders", orderRoutes);
-// router.use("/tickets", ticketRoutes);
+router.use("/orders", orderRoutes);
+router.use("/tickets", ticketRoutes);
 
 module.exports = router;

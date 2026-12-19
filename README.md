@@ -508,3 +508,110 @@ Supported query parameters:
 Returns public details for `PUBLISHED` events. For non-`PUBLISHED` events, returns `200` only if the authenticated caller belongs to the owning organization; otherwise returns `404`.
 
 > **Express 5 Validation Note:** `validate.js` defines coerced/defaulted `query` results via `Object.defineProperty(req, "query", ...)` because Express 5 exposes `req.query` as a getter-only prototype property.
+
+---
+
+## Phase 3 API Reference — Ticketing Engine, Orders & Digital Entry
+
+> **[WARNING] DEVELOPMENT-ONLY PAYMENT WARNING:** The Phase 3 `POST /api/orders` endpoint currently simulates order confirmation: it reserves inventory, marks the `Order` as `CONFIRMED`, and issues valid digital `Ticket` records **without verifying any real payment** (Chapa, Telebirr, and CBE Birr are **not** integrated yet). This flow is strictly for local development and testing and **must not be deployed as a live payment flow**.
+>
+> **Planned Phase 4 Payment Architecture (Not Yet Implemented):**
+> - Add an additive `Payment` model (`id`, `orderId`, `provider`, `txRef` unique, `amount`, `currency` default `ETB`, `status`, `verifiedAt`, `rawWebhookMeta`, `createdAt`, `updatedAt`).
+> - Switch `POST /api/orders` to create `PENDING` orders with reserved inventory and an expiration timer (`expiresAt`).
+> - Initiate payment with supported providers (Chapa, Telebirr, CBE Birr) and process authenticated, idempotent webhooks verified directly against the provider API.
+> - Transition orders `PENDING` → `CONFIRMED` and issue tickets **only** after verified payment; release reserved inventory when unpaid orders expire.
+
+### Additional Environment Variable
+
+```env
+# Required in production (MUST be unique and independent from JWT_SECRET)
+QR_SIGNING_SECRET="replace-with-a-strong-random-qr-hmac-secret"
+```
+
+Generate a cryptographically strong secret using Node.js:
+```bash
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+```
+
+In `NODE_ENV=production`, the server fails fast at startup if `QR_SIGNING_SECRET` is missing **or** if it matches `JWT_SECRET`. Never commit `.env` or reuse `JWT_SECRET` for QR signing.
+
+### Ticket Tier Management (`/api/organizations/:organizationId/events/:eventId/tiers`)
+
+All routes require authentication and membership in `:organizationId`. Only `OWNER` and `ADMIN` can create, update, or delete tiers; `STAFF` can list tiers only.
+
+- **`POST /`** (`OWNER`, `ADMIN`) — Creates a ticket tier with `availableCapacity` initialized to `totalCapacity`.
+  ```json
+  {
+    "name": "Regular",
+    "description": "General admission",
+    "price": 500,
+    "totalCapacity": 100,
+    "maxPerOrder": 5,
+    "status": "ACTIVE"
+  }
+  ```
+- **`GET /`** (`OWNER`, `ADMIN`, `STAFF`) — Lists tiers for the event with order/ticket counts.
+- **`PATCH /:tierId`** (`OWNER`, `ADMIN`) — Updates metadata, price, capacity, or status (`ACTIVE` / `PAUSED`). Uses a row-level lock (`FOR UPDATE`) to prevent reducing `totalCapacity` below sold/reserved quantity (`409`).
+- **`DELETE /:tierId`** (`OWNER`, `ADMIN`) — Rejects with `409 Conflict` if the tier has existing `OrderItem` or `Ticket` records (pause instead).
+
+### Orders (`/api/orders`)
+
+All routes require authentication (`Authorization: Bearer <jwt-token>`).
+
+- **`POST /api/orders`** — Multi-tier, concurrency-safe purchase *(development-only simulated confirmation)*.
+  - Starts a Prisma transaction and acquires a shared row-level lock on the target event first (`SELECT ... FROM "Event" WHERE "id" = <eventId> FOR SHARE`), held until commit. Rejects missing events (`404`) and non-`PUBLISHED` events (`400`).
+  - Duplicate `ticketTierId` lines are merged before enforcing `maxPerOrder`.
+  - Acquires PostgreSQL `SELECT ... FOR UPDATE` row locks on requested `TicketTier` rows in deterministic sorted ID order (prevents deadlocks and stale-price races against concurrent tier updates).
+  - Reads PostgreSQL's real wall-clock time via `SELECT clock_timestamp()` **after** acquiring both the `Event` and `TicketTier` locks (avoiding stale `NOW()` transaction-start timestamps), and rejects purchases if the event has already started (`startDateTime <= clock_timestamp()`) or ended (`endDateTime <= clock_timestamp()`).
+  - Reserves inventory atomically via conditional `UPDATE "TicketTier" ... WHERE "availableCapacity" >= quantity AND "status" = 'ACTIVE'`.
+  - All prices, subtotals, and `totalAmount` are calculated strictly server-side using `Prisma.Decimal` from the locked database rows (client-supplied prices/totals/status are ignored).
+  - Order numbers use 8 random bytes (`AVX-YYYY-<16_HEX_CHARACTERS>`); ticket codes use cryptographic randomness (`AVX-XXXX-XXXX`). Bounded retry (max 3 attempts) handles rare `P2002` collisions on `orderNumber`, `ticketCode`, or `qrPayload` without retrying inventory or unrelated errors.
+  - If any tier fails reservation or any error occurs, the entire transaction rolls back cleanly (`409 Conflict` for insufficient inventory) leaving no partial orders or stale decrements.
+  - Automatically transitions a tier to `SOLD_OUT` when `availableCapacity` reaches `0`.
+  ```json
+  {
+    "eventId": "<published-event-uuid>",
+    "items": [
+      { "ticketTierId": "<regular-tier-uuid>", "quantity": 2 },
+      { "ticketTierId": "<vip-tier-uuid>", "quantity": 1 }
+    ]
+  }
+  ```
+  Returns `201 Created` with `{ order }` (including `orderItems` and issued `tickets`).
+- **`GET /api/orders/my-orders?status=CONFIRMED&page=1&limit=10`** — Paginated orders owned by the authenticated user.
+- **`GET /api/orders/:orderId`** — Returns order details strictly for the owning buyer (`404` otherwise).
+
+### Digital Tickets & Gate Check-In (`/api/tickets`)
+
+All routes require authentication (`Authorization: Bearer <jwt-token>`).
+
+- **`GET /api/tickets/my-tickets?status=VALID&page=1&limit=10`** — Paginated tickets owned by the authenticated customer (derived through `Order.userId`).
+- **`GET /api/tickets/:ticketId`** — Returns ticket details including `ticketCode`, `qrPayload`, event, and tier info for the owning customer (`404` otherwise).
+- **`POST /api/tickets/validate`** — Single-use gate check-in for authorized `OWNER`, `ADMIN`, or `STAFF` members of the ticket's owning organization.
+  - Verifies the HMAC-SHA256 signature on `qrPayload` (`v1.<ticketCode>.<eventId>.<signature>`, no customer PII) using constant-time comparison (`crypto.timingSafeEqual`) **before** acquiring any database connection or lock.
+  - Inside a Prisma transaction, acquires a shared row-level lock on the event (`SELECT ... FROM "Event" WHERE "id" = <eventId> FOR SHARE`), held until transaction completion so concurrent event status changes wait until check-in finishes.
+  - Resolves `organizationId` from the locked event record and verifies scanner membership and role (`OWNER`, `ADMIN`, or `STAFF`; `403` for non-members and cross-tenant staff) before checking event status to avoid leaking lifecycle state to unauthorized callers.
+  - Enforces event lifecycle eligibility: check-in is allowed **only** for `PUBLISHED` events (`DRAFT`, `CANCELLED`, and `COMPLETED` return `400` without modifying ticket status).
+  - Executes an atomic conditional `UPDATE "Ticket" SET "status" = 'USED', "checkedInAt" = clock_timestamp(), "checkedInById" = <staffId> WHERE ... AND "status" = 'VALID' AND EXISTS (SELECT 1 FROM "Event" e WHERE e."id" = "Ticket"."eventId" AND e."status" = 'PUBLISHED')` while the `Event` `FOR SHARE` lock remains held.
+  - `checkedInAt` uses PostgreSQL `clock_timestamp()`.
+  - Simultaneous scans guarantee strictly one `200 OK` and subsequent/concurrent scans receive `409 Conflict`.
+  ```json
+  {
+    "qrPayload": "v1.AVX-7K9P-2M4X.<event-uuid>.<hmac-signature>",
+    "eventId": "<event-uuid>"
+  }
+  ```
+
+### Database Integrity Constraints
+
+Migration `20261219040000_add_ticketing_constraints` adds PostgreSQL `CHECK` constraints as defense-in-depth:
+- `TicketTier`: `price >= 0`, `totalCapacity > 0`, `0 <= availableCapacity <= totalCapacity`, `maxPerOrder > 0`.
+- `Order`: `totalAmount >= 0`.
+- `OrderItem`: `quantity > 0`, `unitPrice >= 0`, `subtotal >= 0`.
+
+### Running Tests
+
+```bash
+npm test
+```
+Runs Phase 1 (`auth.test.js`), Phase 2 (`phase2.test.js`), and Phase 3 (`phase3.test.js`) including the 50-simultaneous-purchase PostgreSQL concurrency test and simultaneous dual-scan gate validation test.
