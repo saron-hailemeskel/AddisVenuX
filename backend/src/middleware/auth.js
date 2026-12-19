@@ -66,7 +66,21 @@ const authorize = (...allowedPlatformRoles) => (req, res, next) => {
   return next();
 };
 
+/**
+ * Optional authentication middleware for mixed public/private read routes.
+ * - No Authorization header: continues anonymously (`req.user` stays undefined).
+ * - Authorization header provided: validates the Bearer JWT strictly and
+ *   returns 401 if malformed, invalid, or expired.
+ */
+const optionalAuthenticate = (req, res, next) => {
+  if (!req.headers.authorization) {
+    return next();
+  }
+  return authenticate(req, res, next);
+};
+
 module.exports = {
   authenticate,
+  optionalAuthenticate,
   authorize,
 };

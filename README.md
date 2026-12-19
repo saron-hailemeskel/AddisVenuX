@@ -369,3 +369,142 @@ Authorization: Bearer <jwt-token>
 }
 ```
 Stack traces are only included when `NODE_ENV=development`. Internal non-operational `500` error details are masked in production.
+
+---
+
+## Phase 2 API Reference — Multi-Tenancy & Event Management
+
+### Tenant Isolation Architecture
+
+AddisVenuX enforces strict separation between two authorization layers:
+
+- **`PlatformRole` (`authorize` in `backend/src/middleware/auth.js`)**: Global SaaS roles (`USER`, `PLATFORM_ADMIN`).
+- **`OrgRole` (`requireOrganizationMember` & `requireOrganizationRole` in `backend/src/middleware/orgAuth.js`)**: Per-organization roles (`OWNER`, `ADMIN`, `STAFF`).
+
+Key tenant-isolation guarantees:
+- `organizationId` is read strictly from route parameters (`:organizationId`), never from `req.body`.
+- Non-members always receive `403 Forbidden` on organization-scoped routes (preventing tenant enumeration).
+- All member and event mutations filter database queries by both resource ID **and** verified `organizationId` (`req.organization.id`).
+- Public discovery routes only expose events with `status: "PUBLISHED"`.
+
+### Organization Role Permission Matrix
+
+| Action | Non-Member | `STAFF` | `ADMIN` | `OWNER` |
+| :--- | :---: | :---: | :---: | :---: |
+| Create organization | Allowed (becomes `OWNER`) | Allowed | Allowed | Allowed |
+| List my organizations | Own only | Own only | Own only | Own only |
+| View org details / members | `403` | Allowed | Allowed | Allowed |
+| Add `STAFF` member | `403` | `403` | Allowed | Allowed |
+| Add `ADMIN` or `OWNER` member | `403` | `403` | `403` | Allowed |
+| Update/remove `STAFF` member | `403` | `403` | Allowed (cannot promote) | Allowed |
+| Update/remove `ADMIN` or `OWNER` | `403` | `403` | `403` | Allowed (cannot remove/demote last `OWNER`) |
+| List organization events | `403` | Allowed | Allowed | Allowed |
+| View private/draft event (`GET /api/events/:eventId`) | `404` | Allowed (own org) | Allowed (own org) | Allowed (own org) |
+| Create / update / transition / delete event | `403` | `403` | Allowed | Allowed |
+
+### Organizations (`/api/organizations`)
+
+All endpoints under `/api/organizations` require `Authorization: Bearer <jwt-token>`.
+
+#### `POST /api/organizations`
+Creates a new organization and atomically assigns the creator as `OWNER` inside a single Prisma transaction.
+
+```json
+{
+  "name": "Addis Tech Events",
+  "slug": "addis-tech-events",
+  "description": "Technology conferences and events in Ethiopia"
+}
+```
+Returns `201 Created` with `{ organization, membership }`. Duplicate slugs return `409 Conflict`.
+
+#### `GET /api/organizations`
+Returns only organizations the authenticated user belongs to, including `myRole`, `membershipId`, `joinedAt`, and `_count` (`members`, `events`).
+
+#### `GET /api/organizations/:organizationId`
+Returns organization details and `myRole` for members only (`403` for non-members).
+
+#### `GET /api/organizations/:organizationId/members`
+Lists members and safe user fields (`id`, `fullName`, `email`, `phoneNumber`).
+
+#### `POST /api/organizations/:organizationId/members`
+Adds an existing registered user by email (`OWNER` or `ADMIN`; `ADMIN` may only add `STAFF`).
+
+```json
+{
+  "email": "staff@example.com",
+  "role": "STAFF"
+}
+```
+
+#### `PATCH /api/organizations/:organizationId/members/:memberId`
+Updates a member's role (`OWNER` or `ADMIN`). `ADMIN` cannot modify `ADMIN`/`OWNER` or promote members. The last `OWNER` cannot be demoted (`409`).
+
+```json
+{
+  "role": "ADMIN"
+}
+```
+
+#### `DELETE /api/organizations/:organizationId/members/:memberId`
+Removes a member (`OWNER` or `ADMIN`). `ADMIN` can only remove `STAFF`. The last `OWNER` cannot be removed (`409`).
+
+### Organization Events (`/api/organizations/:organizationId/events`)
+
+- **`POST /api/organizations/:organizationId/events`** (`OWNER`, `ADMIN`) — Creates an event scoped to `:organizationId` starting in `DRAFT`. Any `organizationId` or `status` in the body is ignored.
+  ```json
+  {
+    "title": "Addis Tech Summit 2027",
+    "description": "Annual conference for developers and founders",
+    "category": "TECH",
+    "venueName": "Millennium Hall",
+    "city": "Addis Ababa",
+    "startDateTime": "2027-05-10T09:00:00.000Z",
+    "endDateTime": "2027-05-10T17:00:00.000Z"
+  }
+  ```
+- **`GET /api/organizations/:organizationId/events?status=DRAFT&page=1&limit=10`** (`OWNER`, `ADMIN`, `STAFF`) — Paginated list of events owned by this organization.
+- **`PATCH /api/organizations/:organizationId/events/:eventId`** (`OWNER`, `ADMIN`) — Updates event metadata. Sending `status` here is rejected (`422`); use `/status` instead.
+- **`PATCH /api/organizations/:organizationId/events/:eventId/status`** (`OWNER`, `ADMIN`) — Controlled lifecycle transition:
+  ```json
+  {
+    "status": "PUBLISHED"
+  }
+  ```
+- **`DELETE /api/organizations/:organizationId/events/:eventId`** (`OWNER`, `ADMIN`) — Rejects with `409 Conflict` if the event has existing orders/tickets or is `COMPLETED` (cancel instead to preserve history).
+
+### Event Lifecycle Transitions
+
+| Current Status | Allowed Next Statuses |
+| :--- | :--- |
+| `DRAFT` | `PUBLISHED`, `CANCELLED` |
+| `PUBLISHED` | `COMPLETED`, `CANCELLED` |
+| `COMPLETED` | *(none — terminal)* |
+| `CANCELLED` | *(none — terminal)* |
+
+Transitioning to `PUBLISHED` also requires valid required fields and `endDateTime` in the future.
+
+### Public Event Discovery (`/api/events`)
+
+#### `GET /api/events`
+No authentication required. Always returns only `PUBLISHED` events.
+
+Supported query parameters:
+| Parameter | Description | Example |
+| :--- | :--- | :--- |
+| `search` | Case-insensitive match on `title` or `description` | `search=technology` |
+| `category` | Case-insensitive exact match on `category` | `category=TECH` |
+| `city` | Case-insensitive exact match on `city` | `city=Addis%20Ababa` |
+| `startDate` | Events with `startDateTime >= startDate` | `startDate=2027-01-01` |
+| `endDate` | Events with `startDateTime <= endDate` (date-only expands to end of day) | `endDate=2027-12-31` |
+| `minPrice` | Events with an `ACTIVE` ticket tier priced `>= minPrice` (ETB) | `minPrice=300` |
+| `maxPrice` | Events with an `ACTIVE` ticket tier priced `<= maxPrice` (ETB) | `maxPrice=1500` |
+| `page` | Page number (`>= 1`, default `1`) | `page=1` |
+| `limit` | Page size (`1..50`, default `10`) | `limit=10` |
+| `sortBy` | Allowed: `startDateTime`, `startDate`, `createdAt`, `title` | `sortBy=startDate` |
+| `sortOrder` | Allowed: `asc`, `desc` (default `asc`) | `sortOrder=asc` |
+
+#### `GET /api/events/:eventId`
+Returns public details for `PUBLISHED` events. For non-`PUBLISHED` events, returns `200` only if the authenticated caller belongs to the owning organization; otherwise returns `404`.
+
+> **Express 5 Validation Note:** `validate.js` defines coerced/defaulted `query` results via `Object.defineProperty(req, "query", ...)` because Express 5 exposes `req.query` as a getter-only prototype property.
