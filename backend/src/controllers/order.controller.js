@@ -1,3 +1,4 @@
+const AppError = require("../utils/appError");
 const orderService = require("../services/order.service");
 const {
   sendCreated,
@@ -6,8 +7,33 @@ const {
 } = require("../utils/response");
 
 const createOrder = async (req, res) => {
-  const order = await orderService.createOrder(req.user.id, req.body);
-  return sendCreated(res, { order }, "Order created and tickets issued successfully");
+  const headerKeyRaw = req.get("Idempotency-Key");
+  const headerKey = headerKeyRaw ? headerKeyRaw.trim() : undefined;
+  const bodyKey = req.body.idempotencyKey;
+
+  if (headerKeyRaw !== undefined && !headerKey) {
+    throw new AppError("Idempotency-Key header must not be empty.", 400);
+  }
+  if (headerKey && headerKey.length > 128) {
+    throw new AppError("Idempotency-Key header must not exceed 128 characters.", 400);
+  }
+  if (headerKey && bodyKey && headerKey !== bodyKey) {
+    throw new AppError(
+      "Conflicting idempotency keys provided in header and request body.",
+      400
+    );
+  }
+
+  const idempotencyKey = headerKey || bodyKey;
+  const { order, isReplay } = await orderService.createOrder(req.user.id, {
+    ...req.body,
+    idempotencyKey,
+  });
+
+  if (isReplay) {
+    return sendSuccess(res, { order, idempotentReplay: true }, "Order retrieved (idempotent replay)");
+  }
+  return sendCreated(res, { order }, "Order reserved successfully. Complete payment before expiry.");
 };
 
 const listMyOrders = async (req, res) => {

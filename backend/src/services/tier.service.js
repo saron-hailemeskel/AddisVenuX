@@ -9,7 +9,8 @@ const TIER_SELECT = {
   description: true,
   price: true,
   totalCapacity: true,
-  availableCapacity: true,
+  reservedCount: true,
+  soldCount: true,
   maxPerOrder: true,
   status: true,
   createdAt: true,
@@ -21,6 +22,11 @@ const TIER_SELECT = {
     },
   },
 };
+
+const serializeTier = (tier) => ({
+  ...tier,
+  availableCapacity: tier.totalCapacity - tier.reservedCount - tier.soldCount,
+});
 
 const MUTABLE_EVENT_STATUSES = new Set(["DRAFT", "PUBLISHED"]);
 const DEFAULT_MAX_PER_ORDER = 5;
@@ -81,20 +87,23 @@ const createTier = async (organizationId, eventId, payload) => {
         );
       }
 
-      return tx.ticketTier.create({
+      const created = await tx.ticketTier.create({
         data: {
           eventId: event.id,
           name: payload.name,
           description: payload.description || null,
           price: priceDecimal,
           totalCapacity: payload.totalCapacity,
-          // Always initialize availableCapacity equal to totalCapacity on create.
-          availableCapacity: payload.totalCapacity,
+          // Always initialize reservedCount and soldCount to 0 on create.
+          reservedCount: 0,
+          soldCount: 0,
           maxPerOrder,
           status: payload.status,
         },
         select: TIER_SELECT,
       });
+
+      return serializeTier(created);
     },
     {
       maxWait: 10000,
@@ -106,11 +115,13 @@ const createTier = async (organizationId, eventId, payload) => {
 const listTiers = async (organizationId, eventId) => {
   await verifyEventOwnership(prisma, organizationId, eventId);
 
-  return prisma.ticketTier.findMany({
+  const tiers = await prisma.ticketTier.findMany({
     where: { eventId },
     orderBy: [{ price: "asc" }, { createdAt: "asc" }],
     select: TIER_SELECT,
   });
+
+  return tiers.map(serializeTier);
 };
 
 const updateTier = async (organizationId, eventId, tierId, payload) => {
@@ -132,7 +143,7 @@ const updateTier = async (organizationId, eventId, tierId, payload) => {
 
       // Row-level lock prevents a concurrent purchase from racing with capacity/price updates.
       const lockedRows = await tx.$queryRaw`
-        SELECT "id", "totalCapacity", "availableCapacity", "maxPerOrder", "status"::text AS "status"
+        SELECT "id", "totalCapacity", "reservedCount", "soldCount", "maxPerOrder", "status"::text AS "status"
         FROM "TicketTier"
         WHERE "id" = ${tierId} AND "eventId" = ${event.id}
         FOR UPDATE
@@ -143,10 +154,9 @@ const updateTier = async (organizationId, eventId, tierId, payload) => {
       }
 
       const current = lockedRows[0];
-      const soldOrReserved = current.totalCapacity - current.availableCapacity;
+      const soldOrReserved = current.reservedCount + current.soldCount;
 
       let nextTotalCapacity = current.totalCapacity;
-      let nextAvailableCapacity = current.availableCapacity;
 
       if (payload.totalCapacity !== undefined) {
         if (payload.totalCapacity < soldOrReserved) {
@@ -156,8 +166,9 @@ const updateTier = async (organizationId, eventId, tierId, payload) => {
           );
         }
         nextTotalCapacity = payload.totalCapacity;
-        nextAvailableCapacity = nextTotalCapacity - soldOrReserved;
       }
+
+      const nextAvailableCapacity = nextTotalCapacity - soldOrReserved;
 
       const nextMaxPerOrder =
         payload.maxPerOrder !== undefined ? payload.maxPerOrder : current.maxPerOrder;
@@ -185,7 +196,7 @@ const updateTier = async (organizationId, eventId, tierId, payload) => {
         nextStatus = nextAvailableCapacity === 0 ? "SOLD_OUT" : "ACTIVE";
       }
 
-      return tx.ticketTier.update({
+      const updated = await tx.ticketTier.update({
         where: { id: current.id },
         data: {
           ...(payload.name !== undefined && { name: payload.name }),
@@ -195,11 +206,12 @@ const updateTier = async (organizationId, eventId, tierId, payload) => {
           }),
           ...(payload.maxPerOrder !== undefined && { maxPerOrder: payload.maxPerOrder }),
           totalCapacity: nextTotalCapacity,
-          availableCapacity: nextAvailableCapacity,
           status: nextStatus,
         },
         select: TIER_SELECT,
       });
+
+      return serializeTier(updated);
     },
     {
       maxWait: 10000,

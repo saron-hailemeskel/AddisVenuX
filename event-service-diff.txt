@@ -1,0 +1,127 @@
+﻿diff --git a/backend/src/services/event.service.js b/backend/src/services/event.service.js
+index aad56bc..2ee8591 100644
+--- a/backend/src/services/event.service.js
++++ b/backend/src/services/event.service.js
+@@ -35,37 +35,49 @@ const PUBLIC_EVENT_SELECT = {
+   organization: {
+     select: {
+       id: true,
+       name: true,
+       slug: true,
+       logoUrl: true,
+     },
+   },
+   ticketTiers: {
+     orderBy: { price: "asc" },
+     select: {
+       id: true,
+       name: true,
+       description: true,
+       price: true,
+-      availableCapacity: true,
++      totalCapacity: true,
++      reservedCount: true,
++      soldCount: true,
+       maxPerOrder: true,
+       status: true,
+     },
+   },
+ };
+ 
++const serializePublicTier = ({ totalCapacity, reservedCount, soldCount, ...tier }) => ({
++  ...tier,
++  availableCapacity: totalCapacity - reservedCount - soldCount,
++});
++
++const serializePublicEvent = (event) => ({
++  ...event,
++  ticketTiers: event.ticketTiers.map(serializePublicTier),
++});
++
+ const ORG_EVENT_SELECT = {
+   id: true,
+   organizationId: true,
+   title: true,
+   slug: true,
+   description: true,
+   category: true,
+   venueName: true,
+   address: true,
+   city: true,
+   bannerUrl: true,
+   startDateTime: true,
+   endDateTime: true,
+   status: true,
+   createdAt: true,
+@@ -174,37 +186,39 @@ const getEventById = async (eventId, userId) => {
+       where: {
+         organizationId_userId: {
+           organizationId: event.organizationId,
+           userId,
+         },
+       },
+       select: { id: true },
+     });
+     isOrgMember = Boolean(membership);
+   }
+ 
+   if (event.status !== "PUBLISHED" && !isOrgMember) {
+     throw new AppError("Event not found.", 404);
+   }
+ 
++  const serializedEvent = serializePublicEvent(event);
++
+   // Return private management counts only to members of the owning organization.
+   if (!isOrgMember) {
+-    const { _count, ...publicEvent } = event;
++    const { _count, ...publicEvent } = serializedEvent;
+     return publicEvent;
+   }
+ 
+-  return event;
++  return serializedEvent;
+ };
+ 
+ const updateEvent = async (organizationId, eventId, payload) => {
+   return prisma.$transaction(
+     async (tx) => {
+       // Acquire an exclusive row lock scoped to both eventId and organizationId
+       // so concurrent detail updates serialize with purchases, check-ins, and
+       // lifecycle transitions.
+       const lockedRows = await tx.$queryRaw`
+         SELECT "id", "slug", "startDateTime", "endDateTime"
+         FROM "Event"
+         WHERE "id" = ${eventId} AND "organizationId" = ${organizationId}
+         FOR UPDATE
+       `;
+ 
+@@ -455,28 +469,28 @@ const discoverPublicEvents = async (query) => {
+ 
+   const orderByField = SORT_FIELD_MAP[sortBy] || "startDateTime";
+   const skip = (page - 1) * limit;
+ 
+   const [events, total] = await Promise.all([
+     prisma.event.findMany({
+       where,
+       orderBy: { [orderByField]: sortOrder },
+       skip,
+       take: limit,
+       select: PUBLIC_EVENT_SELECT,
+     }),
+     prisma.event.count({ where }),
+   ]);
+ 
+-  return { events, total, page, limit };
++  return { events: events.map(serializePublicEvent), total, page, limit };
+ };
+ 
+ module.exports = {
+   ALLOWED_EVENT_TRANSITIONS,
+   createEvent,
+   listOrganizationEvents,
+   getEventById,
+   updateEvent,
+   updateEventStatus,
+   deleteEvent,
+   discoverPublicEvents,
+ };

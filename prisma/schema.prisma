@@ -47,6 +47,31 @@ enum TicketStatus {
   CANCELLED
 }
 
+enum PaymentProvider {
+  CHAPA
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  EXPIRED
+}
+
+enum WebhookStatus {
+  RECEIVED
+  PROCESSING
+  PROCESSED
+  FAILED
+}
+
+enum RefundStatus {
+  PENDING
+  PROCESSING
+  SUCCEEDED
+  FAILED
+}
+
 // -----------------------------------------------------
 // USERS & MULTI-TENANCY
 // -----------------------------------------------------
@@ -132,21 +157,22 @@ model Event {
 }
 
 model TicketTier {
-  id                String           @id @default(uuid())
-  eventId           String
-  name              String           // e.g. "Early Bird", "VIP"
-  description       String?
-  price             Decimal          @db.Decimal(10, 2)
-  totalCapacity     Int
-  availableCapacity Int
-  maxPerOrder       Int              @default(5)
-  status            TicketTierStatus @default(ACTIVE)
-  createdAt         DateTime         @default(now())
-  updatedAt         DateTime         @updatedAt
+  id            String           @id @default(uuid())
+  eventId       String
+  name          String           // e.g. "Early Bird", "VIP"
+  description   String?
+  price         Decimal          @db.Decimal(10, 2)
+  totalCapacity Int
+  reservedCount Int              @default(0)
+  soldCount     Int              @default(0)
+  maxPerOrder   Int              @default(5)
+  status        TicketTierStatus @default(ACTIVE)
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
 
-  event             Event            @relation(fields: [eventId], references: [id], onDelete: Cascade)
-  orderItems        OrderItem[]
-  tickets           Ticket[]
+  event         Event            @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  orderItems    OrderItem[]
+  tickets       Ticket[]
 
   @@index([eventId])
 }
@@ -155,21 +181,27 @@ model TicketTier {
 // ORDERS & TICKETS
 // -----------------------------------------------------
 model Order {
-  id          String      @id @default(uuid())
-  orderNumber String      @unique // e.g. "AVX-2026-0001"
-  userId      String
-  eventId     String
-  totalAmount Decimal     @db.Decimal(10, 2)
-  status      OrderStatus @default(PENDING)
-  expiresAt   DateTime?   // For checkout reservation timers
-  createdAt   DateTime    @default(now())
-  updatedAt   DateTime    @updatedAt
+  id                 String      @id @default(uuid())
+  orderNumber        String      @unique // e.g. "AVX-2026-0001"
+  userId             String
+  eventId            String
+  totalAmount        Decimal     @db.Decimal(10, 2)
+  currency           String      @default("ETB")
+  status             OrderStatus @default(PENDING)
+  idempotencyKey     String?
+  requestHash        String?
+  expiresAt          DateTime?   // Final inventory reservation deadline
+  paymentAcceptUntil DateTime?
+  createdAt          DateTime    @default(now())
+  updatedAt          DateTime    @updatedAt
 
-  user        User        @relation(fields: [userId], references: [id])
-  event       Event       @relation(fields: [eventId], references: [id])
-  orderItems  OrderItem[]
-  tickets     Ticket[]
+  user               User        @relation(fields: [userId], references: [id])
+  event              Event       @relation(fields: [eventId], references: [id])
+  orderItems         OrderItem[]
+  tickets            Ticket[]
+  payments           Payment[]
 
+  @@unique([userId, idempotencyKey])
   @@index([userId])
   @@index([eventId])
   @@index([orderNumber])
@@ -185,7 +217,9 @@ model OrderItem {
 
   order        Order      @relation(fields: [orderId], references: [id], onDelete: Cascade)
   ticketTier   TicketTier @relation(fields: [ticketTierId], references: [id])
+  tickets      Ticket[]
 
+  @@unique([orderId, ticketTierId])
   @@index([orderId])
 }
 
@@ -194,6 +228,8 @@ model Ticket {
   ticketCode    String       @unique // Human-friendly code (e.g. "TX-A9B2-C3D4")
   qrPayload     String       @unique // Secure QR verification string
   orderId       String
+  orderItemId   String
+  sequence      Int
   ticketTierId  String
   eventId       String
   attendeeName  String?
@@ -203,12 +239,90 @@ model Ticket {
   checkedInById String?
 
   order         Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderItem     OrderItem    @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
   ticketTier    TicketTier   @relation(fields: [ticketTierId], references: [id])
   event         Event        @relation(fields: [eventId], references: [id])
   checkedInBy   User?        @relation("CheckedInBy", fields: [checkedInById], references: [id])
 
+  @@unique([orderItemId, sequence])
   @@index([ticketCode])
   @@index([qrPayload])
   @@index([eventId, status])
   @@index([orderId])
+}
+
+// -----------------------------------------------------
+// PAYMENTS, WEBHOOKS & REFUNDS
+// -----------------------------------------------------
+model Payment {
+  id                String          @id @default(uuid())
+  orderId           String
+  provider          PaymentProvider
+  txRef             String          @unique
+  providerReference String?
+  amount            Decimal         @db.Decimal(10, 2)
+  currency          String          @default("ETB")
+  status            PaymentStatus   @default(PENDING)
+  isDuplicate       Boolean         @default(false)
+  checkoutUrl       String?
+  method            String?
+  failureReason     String?
+  rawResponse       Json?
+  expiresAt         DateTime?
+  paidAt            DateTime?
+  verifiedAt        DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  order             Order           @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  refunds           Refund[]
+  webhookEvents     WebhookEvent[]
+
+  @@unique([provider, providerReference])
+  @@index([orderId])
+  @@index([provider, status])
+}
+
+model WebhookEvent {
+  id                  String          @id @default(uuid())
+  provider            PaymentProvider
+  eventKey            String
+  paymentId           String?
+  payload             Json
+  status              WebhookStatus   @default(RECEIVED)
+  attemptCount        Int             @default(0)
+  lastError           String?
+  receivedAt          DateTime        @default(now())
+  processingStartedAt DateTime?
+  processedAt         DateTime?
+
+  payment             Payment?        @relation(fields: [paymentId], references: [id], onDelete: SetNull)
+
+  @@unique([provider, eventKey])
+  @@index([paymentId])
+  @@index([status, receivedAt])
+  @@index([status, processingStartedAt])
+}
+
+model Refund {
+  id                 String       @id @default(uuid())
+  paymentId          String
+  merchantReference  String?      @unique
+  providerReference  String?      @unique
+  amount             Decimal      @db.Decimal(10, 2)
+  currency           String       @default("ETB")
+  status             RefundStatus @default(PENDING)
+  needsManualReview  Boolean      @default(false)
+  reconciliationNote String?
+  reason             String?
+  rawResponse        Json?
+  requestedAt        DateTime     @default(now())
+  processedAt        DateTime?
+  updatedAt          DateTime     @updatedAt
+
+  payment            Payment      @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+
+  @@index([paymentId])
+  @@index([status])
+  @@index([needsManualReview, status])
 }

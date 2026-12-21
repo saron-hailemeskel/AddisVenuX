@@ -14,6 +14,15 @@ const env = {
     process.env.QR_SIGNING_SECRET ||
     (NODE_ENV === "production" ? "" : "addisvenux-dev-qr-signing-secret"),
   BCRYPT_SALT_ROUNDS: parseInt(process.env.BCRYPT_SALT_ROUNDS || "10", 10),
+  CHAPA_SECRET_KEY: process.env.CHAPA_SECRET_KEY || "",
+  CHAPA_WEBHOOK_SECRET: process.env.CHAPA_WEBHOOK_SECRET || "",
+  CHAPA_BASE_URL: process.env.CHAPA_BASE_URL || "https://api.chapa.co",
+  CHAPA_TIMEOUT_MS: parseInt(process.env.CHAPA_TIMEOUT_MS || "10000", 10),
+  APP_BASE_URL: process.env.APP_BASE_URL || "http://localhost:5000",
+  ORDER_RESERVATION_MINUTES: parseInt(process.env.ORDER_RESERVATION_MINUTES || "15", 10),
+  PAYMENT_ACCEPT_GRACE_MINUTES: parseInt(process.env.PAYMENT_ACCEPT_GRACE_MINUTES || "2", 10),
+  MAINTENANCE_INTERVAL_MS: parseInt(process.env.MAINTENANCE_INTERVAL_MS || "60000", 10),
+  REFUND_STALE_SECONDS: parseInt(process.env.REFUND_STALE_SECONDS || "120", 10),
 };
 
 if (NODE_ENV === "production") {

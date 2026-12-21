@@ -1,11 +1,9 @@
+const crypto = require("node:crypto");
 const { Prisma } = require("@prisma/client");
 const prisma = require("../config/prisma");
+const env = require("../config/env");
 const AppError = require("../utils/appError");
-const {
-  generateOrderNumber,
-  generateTicketCode,
-  signQrPayload,
-} = require("../utils/qr");
+const { generateOrderNumber } = require("../utils/qr");
 
 const ORDER_DETAIL_SELECT = {
   id: true,
@@ -13,8 +11,10 @@ const ORDER_DETAIL_SELECT = {
   userId: true,
   eventId: true,
   totalAmount: true,
+  currency: true,
   status: true,
   expiresAt: true,
+  paymentAcceptUntil: true,
   createdAt: true,
   updatedAt: true,
   event: {
@@ -62,7 +62,9 @@ const ORDER_LIST_SELECT = {
   orderNumber: true,
   eventId: true,
   totalAmount: true,
+  currency: true,
   status: true,
+  expiresAt: true,
   createdAt: true,
   updatedAt: true,
   event: {
@@ -154,208 +156,289 @@ const executeWithCodeCollisionRetry = async (
   }
 };
 
-const createOrder = async (userId, { eventId, items }) => {
+const DEFAULT_CURRENCY = "ETB";
+
+const computeOrderRequestHash = ({ userId, eventId, currency, normalizedItems }) => {
+  const canonical = JSON.stringify({
+    userId,
+    eventId,
+    currency,
+    items: normalizedItems.map((item) => ({
+      ticketTierId: item.ticketTierId,
+      quantity: item.quantity,
+    })),
+  });
+  return crypto.createHash("sha256").update(canonical, "utf8").digest("hex");
+};
+
+const isIdempotencyUniqueError = (err) => {
+  if (!err || err.code !== "P2002") {
+    return false;
+  }
+  const rawTarget = err.meta?.target;
+  const targets = Array.isArray(rawTarget)
+    ? rawTarget
+    : typeof rawTarget === "string"
+      ? [rawTarget]
+      : [];
+
+  return targets.some(
+    (target) =>
+      target.includes("idempotencyKey") || target === "Order_userId_idempotencyKey_key"
+  );
+};
+
+const createOrder = async (userId, { eventId, items, idempotencyKey }) => {
   const normalizedItems = normalizeOrderItems(items);
+  const currency = DEFAULT_CURRENCY;
+  const requestHash = idempotencyKey
+    ? computeOrderRequestHash({ userId, eventId, currency, normalizedItems })
+    : null;
 
-  return executeWithCodeCollisionRetry(() =>
-    prisma.$transaction(
-      async (tx) => {
-        // 1. Acquire a shared row-level lock on the Event first so concurrent
-        //    event status/date updates (FOR UPDATE in event.service.js) wait until
-        //    this purchase commits, while concurrent purchases/check-ins proceed
-        //    in parallel without blocking each other.
-        const eventRows = await tx.$queryRaw`
-          SELECT "id", "status"::text AS "status", "startDateTime", "endDateTime"
-          FROM "Event"
-          WHERE "id" = ${eventId}
-          FOR SHARE
-        `;
+  try {
+    return await executeWithCodeCollisionRetry(() =>
+      prisma.$transaction(
+        async (tx) => {
+          if (idempotencyKey) {
+            const existingOrder = await tx.order.findUnique({
+              where: {
+                userId_idempotencyKey: {
+                  userId,
+                  idempotencyKey,
+                },
+              },
+              select: {
+                id: true,
+                requestHash: true,
+              },
+            });
 
-        const buyer = await tx.user.findUnique({
-          where: { id: userId },
-          select: {
-            id: true,
-            fullName: true,
-            email: true,
-          },
-        });
+            if (existingOrder) {
+              if (existingOrder.requestHash !== requestHash) {
+                throw new AppError(
+                  "Idempotency key has already been used for a different order request.",
+                  409
+                );
+              }
+              const replayOrder = await tx.order.findUnique({
+                where: { id: existingOrder.id },
+                select: ORDER_DETAIL_SELECT,
+              });
+              return { order: replayOrder, isReplay: true };
+            }
+          }
 
-        if (!buyer) {
-          throw new AppError("Authenticated user account not found.", 401);
-        }
-
-        if (eventRows.length === 0) {
-          throw new AppError("Event not found.", 404);
-        }
-
-        const event = eventRows[0];
-
-        if (event.status !== "PUBLISHED") {
-          throw new AppError("Tickets can only be purchased for PUBLISHED events.", 400);
-        }
-
-        // 2. Acquire PostgreSQL row-level locks on requested TicketTier rows
-        //    one-by-one in deterministic sorted ID order. This prevents deadlocks
-        //    across concurrent multi-tier orders AND blocks concurrent price,
-        //    status, or capacity updates in tier.service.js until commit.
-        const lockedTierMap = new Map();
-        for (const item of normalizedItems) {
-          const rows = await tx.$queryRaw`
-            SELECT "id", "eventId", "name", "price", "maxPerOrder",
-                   "availableCapacity", "status"::text AS "status"
-            FROM "TicketTier"
-            WHERE "id" = ${item.ticketTierId}
-            FOR UPDATE
+          // 1. Acquire a shared row-level lock on the Event first so concurrent
+          //    event status/date updates (FOR UPDATE in event.service.js) wait until
+          //    this reservation commits, while concurrent reservations/check-ins proceed
+          //    in parallel without blocking each other.
+          const eventRows = await tx.$queryRaw`
+            SELECT "id", "status"::text AS "status", "startDateTime", "endDateTime"
+            FROM "Event"
+            WHERE "id" = ${eventId}
+            FOR SHARE
           `;
 
-          if (rows.length > 0) {
-            lockedTierMap.set(rows[0].id, rows[0]);
-          }
-        }
-
-        // 3. Read PostgreSQL's real wall-clock time AFTER all locks are held.
-        //    Do not use NOW(), which reflects transaction start time and could be
-        //    stale if this transaction waited on Event or TicketTier locks.
-        const timeRows = await tx.$queryRaw`SELECT clock_timestamp() AS "dbNow"`;
-        const dbNow = new Date(timeRows[0].dbNow);
-        const eventStart = new Date(event.startDateTime);
-        const eventEnd = new Date(event.endDateTime);
-
-        if (eventEnd <= dbNow) {
-          throw new AppError("Tickets cannot be purchased for an event that has ended.", 400);
-        }
-
-        if (eventStart <= dbNow) {
-          throw new AppError(
-            "Tickets cannot be purchased after the event has started.",
-            400
-          );
-        }
-
-        // Validate ownership, status, and maxPerOrder from the LOCKED authoritative rows.
-        for (const item of normalizedItems) {
-          const tier = lockedTierMap.get(item.ticketTierId);
-          if (!tier || tier.eventId !== eventId) {
-            throw new AppError(
-              "One or more ticket tiers do not belong to the selected event.",
-              404
-            );
-          }
-
-          if (tier.status === "PAUSED") {
-            throw new AppError(`Ticket tier "${tier.name}" is currently inactive.`, 400);
-          }
-
-          if (item.quantity > tier.maxPerOrder) {
-            throw new AppError(
-              `Requested quantity (${item.quantity}) exceeds maxPerOrder (${tier.maxPerOrder}) for tier "${tier.name}".`,
-              422
-            );
-          }
-
-          if (tier.status !== "ACTIVE" || tier.availableCapacity < item.quantity) {
-            throw new AppError(
-              `Insufficient inventory or tier unavailable for "${tier.name}".`,
-              409
-            );
-          }
-        }
-
-        // Reserve inventory atomically in PostgreSQL (defense-in-depth alongside FOR UPDATE).
-        // Compute all prices exclusively from the locked authoritative Decimal values.
-        let totalAmount = new Prisma.Decimal("0.00");
-        const orderItemsData = [];
-        const ticketsData = [];
-        const generatedCodesInOrder = new Set();
-
-        for (const item of normalizedItems) {
-          const tier = lockedTierMap.get(item.ticketTierId);
-
-          const updatedRows = await tx.$executeRaw`
-            UPDATE "TicketTier"
-            SET "availableCapacity" = "availableCapacity" - ${item.quantity},
-                "status" = CASE
-                  WHEN "availableCapacity" - ${item.quantity} = 0 THEN 'SOLD_OUT'::"TicketTierStatus"
-                  ELSE "status"
-                END,
-                "updatedAt" = clock_timestamp()
-            WHERE "id" = ${item.ticketTierId}
-              AND "eventId" = ${eventId}
-              AND "status" = 'ACTIVE'::"TicketTierStatus"
-              AND "availableCapacity" >= ${item.quantity}
-          `;
-
-          if (updatedRows !== 1) {
-            // Throw inside the transaction to roll back all earlier tier decrements.
-            throw new AppError(
-              `Insufficient inventory or tier unavailable for "${tier.name}".`,
-              409
-            );
-          }
-
-          // Compute prices exclusively from locked database Decimal values.
-          const unitPrice = new Prisma.Decimal(tier.price);
-          const subtotal = unitPrice.mul(item.quantity);
-          totalAmount = totalAmount.add(subtotal);
-
-          orderItemsData.push({
-            ticketTierId: tier.id,
-            quantity: item.quantity,
-            unitPrice,
-            subtotal,
+          const buyer = await tx.user.findUnique({
+            where: { id: userId },
+            select: {
+              id: true,
+              fullName: true,
+              email: true,
+            },
           });
 
-          for (let i = 0; i < item.quantity; i += 1) {
-            let ticketCode = generateTicketCode();
-            while (generatedCodesInOrder.has(ticketCode)) {
-              ticketCode = generateTicketCode();
-            }
-            generatedCodesInOrder.add(ticketCode);
+          if (!buyer) {
+            throw new AppError("Authenticated user account not found.", 401);
+          }
 
-            const qrPayload = signQrPayload({ ticketCode, eventId });
-            ticketsData.push({
-              ticketCode,
-              qrPayload,
+          if (eventRows.length === 0) {
+            throw new AppError("Event not found.", 404);
+          }
+
+          const event = eventRows[0];
+
+          if (event.status !== "PUBLISHED") {
+            throw new AppError("Tickets can only be purchased for PUBLISHED events.", 400);
+          }
+
+          // 2. Acquire PostgreSQL row-level locks on requested TicketTier rows
+          //    one-by-one in deterministic sorted ID order. This prevents deadlocks
+          //    across concurrent multi-tier orders AND blocks concurrent price,
+          //    status, or capacity updates in tier.service.js until commit.
+          const lockedTierMap = new Map();
+          for (const item of normalizedItems) {
+            const rows = await tx.$queryRaw`
+              SELECT "id", "eventId", "name", "price", "maxPerOrder",
+                     "totalCapacity", "reservedCount", "soldCount",
+                     "status"::text AS "status"
+              FROM "TicketTier"
+              WHERE "id" = ${item.ticketTierId}
+              FOR UPDATE
+            `;
+
+            if (rows.length > 0) {
+              lockedTierMap.set(rows[0].id, rows[0]);
+            }
+          }
+
+          // 3. Read PostgreSQL's real wall-clock time AFTER all locks are held.
+          //    Do not use NOW(), which reflects transaction start time and could be
+          //    stale if this transaction waited on Event or TicketTier locks.
+          const timeRows = await tx.$queryRaw`SELECT clock_timestamp() AS "dbNow"`;
+          const dbNow = new Date(timeRows[0].dbNow);
+          const eventStart = new Date(event.startDateTime);
+          const eventEnd = new Date(event.endDateTime);
+
+          if (eventEnd <= dbNow) {
+            throw new AppError("Tickets cannot be purchased for an event that has ended.", 400);
+          }
+
+          if (eventStart <= dbNow) {
+            throw new AppError(
+              "Tickets cannot be purchased after the event has started.",
+              400
+            );
+          }
+
+          // Validate ownership, status, and maxPerOrder from the LOCKED authoritative rows.
+          for (const item of normalizedItems) {
+            const tier = lockedTierMap.get(item.ticketTierId);
+            if (!tier || tier.eventId !== eventId) {
+              throw new AppError(
+                "One or more ticket tiers do not belong to the selected event.",
+                404
+              );
+            }
+
+            if (tier.status === "PAUSED") {
+              throw new AppError(`Ticket tier "${tier.name}" is currently inactive.`, 400);
+            }
+
+            if (item.quantity > tier.maxPerOrder) {
+              throw new AppError(
+                `Requested quantity (${item.quantity}) exceeds maxPerOrder (${tier.maxPerOrder}) for tier "${tier.name}".`,
+                422
+              );
+            }
+
+            const availableCapacity =
+              tier.totalCapacity - tier.reservedCount - tier.soldCount;
+            if (tier.status !== "ACTIVE" || availableCapacity < item.quantity) {
+              throw new AppError(
+                `Insufficient inventory or tier unavailable for "${tier.name}".`,
+                409
+              );
+            }
+          }
+
+          // 4. Atomically increment reservedCount in PostgreSQL (defense-in-depth alongside FOR UPDATE).
+          //    Compute all prices exclusively from the locked authoritative Decimal values.
+          let totalAmount = new Prisma.Decimal("0.00");
+          const orderItemsData = [];
+
+          for (const item of normalizedItems) {
+            const tier = lockedTierMap.get(item.ticketTierId);
+
+            const updatedRows = await tx.$executeRaw`
+              UPDATE "TicketTier"
+              SET "reservedCount" = "reservedCount" + ${item.quantity},
+                  "status" = CASE
+                    WHEN "totalCapacity" - ("reservedCount" + ${item.quantity}) - "soldCount" = 0 THEN 'SOLD_OUT'::"TicketTierStatus"
+                    ELSE "status"
+                  END,
+                  "updatedAt" = clock_timestamp()
+              WHERE "id" = ${item.ticketTierId}
+                AND "eventId" = ${eventId}
+                AND "status" = 'ACTIVE'::"TicketTierStatus"
+                AND ("totalCapacity" - "reservedCount" - "soldCount") >= ${item.quantity}
+            `;
+
+            if (updatedRows !== 1) {
+              // Throw inside the transaction to roll back all earlier tier reservations.
+              throw new AppError(
+                `Insufficient inventory or tier unavailable for "${tier.name}".`,
+                409
+              );
+            }
+
+            const unitPrice = new Prisma.Decimal(tier.price);
+            const subtotal = unitPrice.mul(item.quantity);
+            totalAmount = totalAmount.add(subtotal);
+
+            orderItemsData.push({
               ticketTierId: tier.id,
-              eventId,
-              attendeeName: buyer.fullName,
-              attendeeEmail: buyer.email,
-              status: "VALID",
+              quantity: item.quantity,
+              unitPrice,
+              subtotal,
             });
           }
+
+          const expiresAt = new Date(
+            dbNow.getTime() + env.ORDER_RESERVATION_MINUTES * 60 * 1000
+          );
+          const paymentAcceptUntil = new Date(
+            expiresAt.getTime() + env.PAYMENT_ACCEPT_GRACE_MINUTES * 60 * 1000
+          );
+
+          // 5. Create PENDING reservation order. Tickets are issued only upon
+          //    verified successful payment confirmation.
+          const createdOrder = await tx.order.create({
+            data: {
+              orderNumber: generateOrderNumber(),
+              userId,
+              eventId,
+              totalAmount,
+              currency,
+              status: "PENDING",
+              expiresAt,
+              paymentAcceptUntil,
+              ...(idempotencyKey ? { idempotencyKey, requestHash } : {}),
+              orderItems: {
+                create: orderItemsData,
+              },
+            },
+            select: ORDER_DETAIL_SELECT,
+          });
+
+          return { order: createdOrder, isReplay: false };
+        },
+        {
+          // Allow high-concurrency bursts (e.g. 50 simultaneous requests on one hot tier)
+          // to wait for the PostgreSQL row lock instead of failing prematurely in Prisma's pool.
+          maxWait: 10000,
+          timeout: 15000,
         }
-
-        // DEVELOPMENT-ONLY NOTE: Payment gateway integration (Chapa/Telebirr/CBE Birr)
-        // is not implemented in Phase 3. Orders are confirmed immediately with ticket
-        // issuance for development and testing only. Do NOT deploy as a live payment flow.
-        // Phase 4 will introduce PENDING -> verified payment webhook -> CONFIRMED.
-        const order = await tx.order.create({
-          data: {
-            orderNumber: generateOrderNumber(),
+      )
+    );
+  } catch (err) {
+    if (idempotencyKey && isIdempotencyUniqueError(err)) {
+      const existingOrder = await prisma.order.findUnique({
+        where: {
+          userId_idempotencyKey: {
             userId,
-            eventId,
-            totalAmount,
-            status: "CONFIRMED",
-            orderItems: {
-              create: orderItemsData,
-            },
-            tickets: {
-              create: ticketsData,
-            },
+            idempotencyKey,
           },
-          select: ORDER_DETAIL_SELECT,
-        });
+        },
+        select: {
+          ...ORDER_DETAIL_SELECT,
+          requestHash: true,
+        },
+      });
 
-        return order;
-      },
-      {
-        // Allow high-concurrency bursts (e.g. 50 simultaneous requests on one hot tier)
-        // to wait for the PostgreSQL row lock instead of failing prematurely in Prisma's pool.
-        maxWait: 10000,
-        timeout: 15000,
+      if (existingOrder) {
+        if (existingOrder.requestHash !== requestHash) {
+          throw new AppError(
+            "Idempotency key has already been used for a different order request.",
+            409
+          );
+        }
+        const { requestHash: _ignored, ...order } = existingOrder;
+        return { order, isReplay: true };
       }
-    )
-  );
+    }
+    throw err;
+  }
 };
 
 const listMyOrders = async (userId, { status, page, limit }) => {
