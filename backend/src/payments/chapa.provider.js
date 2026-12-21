@@ -223,9 +223,11 @@ const refundTransaction = async ({
   txRef,
   amount,
   reason,
+  merchantReference,
   refundReference,
 }) => {
   const secretKey = getSecretKey();
+  const outboundReference = merchantReference || refundReference || null;
 
   const response = await fetchWithTimeout(
     `${env.CHAPA_BASE_URL}/v1/refund/${encodeURIComponent(txRef)}`,
@@ -238,7 +240,7 @@ const refundTransaction = async ({
       body: JSON.stringify({
         ...(amount !== undefined ? { amount: String(amount) } : {}),
         ...(reason ? { reason } : {}),
-        ...(refundReference ? { reference: refundReference } : {}),
+        ...(outboundReference ? { reference: outboundReference } : {}),
       }),
     }
   );
@@ -255,15 +257,14 @@ const refundTransaction = async ({
     }
     return {
       status: "FAILED",
-      providerReference: data?.data?.reference || data?.data?.ref_id || null,
+      providerReference: data?.data?.ref_id || data?.data?.reference || null,
       failureReason: data?.message || `Chapa refund rejected with HTTP ${response.status}`,
       rawResponse: data,
     };
   }
 
-  // Never mark SUCCEEDED merely because POST /v1/refund was accepted;
-  // leave in PROCESSING until verified via verifyRefund unless explicitly settled.
-  const providerRef = data?.data?.ref_id || data?.data?.reference || refundReference || null;
+  // Never substitute merchantReference/refundReference for a missing provider reference.
+  const providerRef = data?.data?.ref_id || data?.data?.reference || null;
   const innerStatus = String(data?.data?.status || "").toLowerCase();
   const isSettled = innerStatus === "succeeded" || innerStatus === "completed";
 
@@ -275,18 +276,19 @@ const refundTransaction = async ({
   };
 };
 
-const verifyRefund = async ({ providerReference }) => {
+const verifyRefund = async ({ providerReference, merchantReference }) => {
   const secretKey = getSecretKey();
-  if (!providerReference) {
+  const refToVerify = providerReference || merchantReference;
+  if (!refToVerify) {
     throw createProviderError(
-      "Cannot verify Chapa refund without providerReference.",
+      "Cannot verify Chapa refund without providerReference or merchantReference.",
       400,
       { isAmbiguous: false }
     );
   }
 
   const response = await fetchWithTimeout(
-    `${env.CHAPA_BASE_URL}/v1/refund/${encodeURIComponent(providerReference)}/verify`,
+    `${env.CHAPA_BASE_URL}/v1/refund/${encodeURIComponent(refToVerify)}/verify`,
     {
       method: "GET",
       headers: {
@@ -315,7 +317,7 @@ const verifyRefund = async ({ providerReference }) => {
 
   return {
     status,
-    providerReference: data?.data?.ref_id || data?.data?.reference || providerReference,
+    providerReference: data?.data?.ref_id || data?.data?.reference || providerReference || null,
     failureReason: status === "FAILED" ? data?.message || `Chapa refund status: ${rawStatus}` : null,
     rawResponse: data,
   };
