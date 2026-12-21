@@ -109,8 +109,9 @@ const initiatePayment = async (
 
   const callbackUrl = `${env.APP_BASE_URL}/api/webhooks/${providerAdapter.name.toLowerCase()}`;
 
+  let initResult;
   try {
-    const initResult = await providerAdapter.initializeCheckout({
+    initResult = await providerAdapter.initializeCheckout({
       txRef: prep.payment.txRef,
       amount: prep.payment.amount.toString(),
       currency: prep.payment.currency,
@@ -120,20 +121,6 @@ const initiatePayment = async (
       callbackUrl,
       returnUrl,
     });
-
-    const updatedPayment = await prisma.payment.update({
-      where: { id: prep.payment.id },
-      data: {
-        checkoutUrl: initResult.checkoutUrl,
-        ...(initResult.providerReference
-          ? { providerReference: initResult.providerReference }
-          : {}),
-        rawResponse: initResult.rawResponse ?? undefined,
-      },
-      select: PAYMENT_DETAIL_SELECT,
-    });
-
-    return updatedPayment;
   } catch (err) {
     // Only mark definitively FAILED if the provider rejected the request;
     // ambiguous timeouts/5xx remain PENDING for reconciliation.
@@ -154,6 +141,36 @@ const initiatePayment = async (
       });
     }
     throw err;
+  }
+
+  // Provider checkout succeeded: persist details without ever marking status FAILED on DB error.
+  const updateData = {
+    checkoutUrl: initResult.checkoutUrl,
+    ...(initResult.providerReference
+      ? { providerReference: initResult.providerReference }
+      : {}),
+    rawResponse: initResult.rawResponse ?? undefined,
+  };
+
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      return await prisma.payment.update({
+        where: { id: prep.payment.id },
+        data: updateData,
+        select: PAYMENT_DETAIL_SELECT,
+      });
+    } catch (persistErr) {
+      if (attempt === 2) {
+        console.error(
+          `[PaymentService] Failed to persist initialized checkout for txRef=${prep.payment.txRef}:`,
+          persistErr.message
+        );
+        throw new AppError(
+          "Payment checkout was initialized with the provider, but failed to persist session details. Please retry verification.",
+          503
+        );
+      }
+    }
   }
 };
 
