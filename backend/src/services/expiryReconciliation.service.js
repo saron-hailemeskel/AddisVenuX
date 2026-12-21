@@ -13,9 +13,9 @@ const expireOverdueReservations = async ({ batchSize = 50 } = {}) => {
     SELECT "id", "eventId"
     FROM "Order"
     WHERE "status" = 'PENDING'::"OrderStatus"
-      AND "expiresAt" IS NOT NULL
-      AND "expiresAt" <= clock_timestamp()
-    ORDER BY "expiresAt" ASC
+      AND COALESCE("paymentAcceptUntil", "expiresAt") IS NOT NULL
+      AND COALESCE("paymentAcceptUntil", "expiresAt") <= clock_timestamp()
+    ORDER BY COALESCE("paymentAcceptUntil", "expiresAt") ASC
     LIMIT ${batchSize}
   `;
 
@@ -33,7 +33,7 @@ const expireOverdueReservations = async ({ batchSize = 50 } = {}) => {
           `;
 
           const lockedOrders = await tx.$queryRaw`
-            SELECT "id", "status"::text AS "status", "expiresAt"
+            SELECT "id", "status"::text AS "status", "expiresAt", "paymentAcceptUntil"
             FROM "Order"
             WHERE "id" = ${candidate.id}
             FOR UPDATE
@@ -46,11 +46,12 @@ const expireOverdueReservations = async ({ batchSize = 50 } = {}) => {
           const order = lockedOrders[0];
           const timeRows = await tx.$queryRaw`SELECT clock_timestamp() AS "dbNow"`;
           const dbNow = new Date(timeRows[0].dbNow);
+          const cutoff = order.paymentAcceptUntil || order.expiresAt;
 
           if (
             order.status !== "PENDING" ||
-            !order.expiresAt ||
-            new Date(order.expiresAt) > dbNow
+            !cutoff ||
+            new Date(cutoff) > dbNow
           ) {
             return false;
           }

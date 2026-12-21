@@ -440,7 +440,7 @@ const applyVerifiedPaymentResult = async (txRef, verification) => {
           select: PAYMENT_DETAIL_SELECT,
         });
 
-        await tx.refund.create({
+        const lateRefund = await tx.refund.create({
           data: {
             paymentId: latePayment.id,
             merchantReference: generateMerchantReference(),
@@ -451,7 +451,11 @@ const applyVerifiedPaymentResult = async (txRef, verification) => {
           },
         });
 
-        return { payment: latePayment, outcome: "LATE_PAYMENT_REFUND_QUEUED" };
+        return {
+          payment: latePayment,
+          refund: lateRefund,
+          outcome: "LATE_PAYMENT_REFUND_QUEUED",
+        };
       }
 
       // 4. Normal confirmation path: lock TicketTiers in sorted order, convert
