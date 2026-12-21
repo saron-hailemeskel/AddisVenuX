@@ -23,6 +23,7 @@ const env = {
   PAYMENT_ACCEPT_GRACE_MINUTES: parseInt(process.env.PAYMENT_ACCEPT_GRACE_MINUTES || "2", 10),
   MAINTENANCE_INTERVAL_MS: parseInt(process.env.MAINTENANCE_INTERVAL_MS || "60000", 10),
   REFUND_STALE_SECONDS: parseInt(process.env.REFUND_STALE_SECONDS || "120", 10),
+  WEBHOOK_STALE_SECONDS: parseInt(process.env.WEBHOOK_STALE_SECONDS || "120", 10),
 };
 
 if (NODE_ENV === "production") {

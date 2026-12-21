@@ -1,7 +1,22 @@
 const prisma = require("../config/prisma");
+const env = require("../config/env");
 const AppError = require("../utils/appError");
 const { getProvider } = require("../payments/providerRegistry");
 const paymentService = require("./payment.service");
+
+const isWebhookProcessingStale = (
+  webhookEvent,
+  staleSeconds = env.WEBHOOK_STALE_SECONDS
+) => {
+  if (!webhookEvent || webhookEvent.status !== "PROCESSING") {
+    return false;
+  }
+  if (!webhookEvent.processingStartedAt) {
+    return true;
+  }
+  const elapsedMs = Date.now() - new Date(webhookEvent.processingStartedAt).getTime();
+  return elapsedMs >= staleSeconds * 1000;
+};
 
 const isWebhookUniqueError = (err) => {
   if (!err || err.code !== "P2002") {
@@ -81,7 +96,10 @@ const receiveAndProcessWebhook = async ({
       };
     }
 
-    if (webhookEvent.status === "PROCESSING") {
+    if (
+      webhookEvent.status === "PROCESSING" &&
+      !isWebhookProcessingStale(webhookEvent)
+    ) {
       return {
         webhookEvent,
         duplicate: true,
@@ -90,13 +108,25 @@ const receiveAndProcessWebhook = async ({
     }
   }
 
-  // 4. Atomically claim the event for processing (prevents concurrent duplicate processing).
+  // 4. Atomically claim the event for processing (prevents concurrent duplicate processing,
+  //    while allowing recovery of stale PROCESSING events after worker crash/timeout).
+  const staleSeconds = env.WEBHOOK_STALE_SECONDS;
   const claimedRows = await prisma.$executeRaw`
     UPDATE "WebhookEvent"
     SET "status" = 'PROCESSING'::"WebhookStatus",
-        "attemptCount" = "attemptCount" + 1
+        "attemptCount" = "attemptCount" + 1,
+        "processingStartedAt" = clock_timestamp()
     WHERE "id" = ${webhookEvent.id}
-      AND "status" IN ('RECEIVED'::"WebhookStatus", 'FAILED'::"WebhookStatus")
+      AND (
+        "status" IN ('RECEIVED'::"WebhookStatus", 'FAILED'::"WebhookStatus")
+        OR (
+          "status" = 'PROCESSING'::"WebhookStatus"
+          AND (
+            "processingStartedAt" IS NULL
+            OR "processingStartedAt" <= (clock_timestamp() - (${staleSeconds} * interval '1 second'))
+          )
+        )
+      )
   `;
 
   if (claimedRows !== 1) {
@@ -138,6 +168,7 @@ const receiveAndProcessWebhook = async ({
         paymentId: payment.id,
         status: "PROCESSED",
         lastError: null,
+        processingStartedAt: null,
         processedAt: new Date(),
       },
     });
@@ -156,6 +187,7 @@ const receiveAndProcessWebhook = async ({
         data: {
           ...(linkedPayment?.id ? { paymentId: linkedPayment.id } : {}),
           status: "FAILED",
+          processingStartedAt: null,
           lastError: err.message || "Webhook processing failed.",
         },
       });
