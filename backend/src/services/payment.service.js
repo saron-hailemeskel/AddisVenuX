@@ -4,6 +4,7 @@ const prisma = require("../config/prisma");
 const env = require("../config/env");
 const AppError = require("../utils/appError");
 const { getProvider } = require("../payments/providerRegistry");
+const { generateMerchantReference } = require("./refund.service");
 const {
   buildPendingTickets,
   validateAndPrepareTicketsForOrder,
@@ -372,6 +373,7 @@ const applyVerifiedPaymentResult = async (txRef, verification) => {
         const duplicateRefund = await tx.refund.create({
           data: {
             paymentId: duplicatePayment.id,
+            merchantReference: generateMerchantReference(),
             amount: duplicatePayment.amount,
             currency: duplicatePayment.currency,
             status: "PENDING",
@@ -424,6 +426,7 @@ const applyVerifiedPaymentResult = async (txRef, verification) => {
         await tx.refund.create({
           data: {
             paymentId: latePayment.id,
+            merchantReference: generateMerchantReference(),
             amount: latePayment.amount,
             currency: latePayment.currency,
             status: "PENDING",

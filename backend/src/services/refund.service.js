@@ -1,3 +1,4 @@
+const crypto = require("node:crypto");
 const { Prisma } = require("@prisma/client");
 const prisma = require("../config/prisma");
 const AppError = require("../utils/appError");
@@ -5,13 +6,20 @@ const { getProvider } = require("../payments/providerRegistry");
 
 const ACTIVE_REFUND_STATUSES = ["PENDING", "PROCESSING", "SUCCEEDED"];
 
+const generateMerchantReference = () => {
+  return `AVX-REF-${crypto.randomBytes(8).toString("hex").toUpperCase()}`;
+};
+
 const REFUND_SELECT = {
   id: true,
   paymentId: true,
+  merchantReference: true,
   providerReference: true,
   amount: true,
   currency: true,
   status: true,
+  needsManualReview: true,
+  reconciliationNote: true,
   reason: true,
   requestedAt: true,
   processedAt: true,
@@ -93,6 +101,7 @@ const createAndProcessRefund = async (paymentId, { amount, reason } = {}) => {
       const refund = await tx.refund.create({
         data: {
           paymentId: payment.id,
+          merchantReference: generateMerchantReference(),
           amount: refundAmount,
           currency: payment.currency,
           status: "PENDING",
@@ -153,13 +162,15 @@ const executeProviderRefund = async (refundId) => {
   const providerAdapter = getProvider(refundWithPayment.payment.provider);
 
   try {
+    const merchantRef = refundWithPayment.merchantReference || refundWithPayment.id;
     const result = await providerAdapter.refundTransaction({
       txRef: refundWithPayment.payment.txRef,
       providerReference: refundWithPayment.payment.providerReference,
       amount: refundWithPayment.amount.toString(),
       currency: refundWithPayment.currency,
       reason: refundWithPayment.reason,
-      refundReference: refundWithPayment.id,
+      merchantReference: merchantRef,
+      refundReference: merchantRef,
     });
 
     const nextStatus =
@@ -276,6 +287,7 @@ const verifyAndReconcileRefund = async (refundId) => {
 
 module.exports = {
   REFUND_SELECT,
+  generateMerchantReference,
   createAndProcessRefund,
   executeProviderRefund,
   verifyAndReconcileRefund,
