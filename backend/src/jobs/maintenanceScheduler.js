@@ -26,11 +26,12 @@ const runMaintenanceCycle = async () => {
   }
 
   inFlightCycle = (async () => {
-    const [expiry, paymentReconciliation, refundReconciliation] = await Promise.all([
-      expiryReconciliationService.expireOverdueReservations(),
-      expiryReconciliationService.reconcilePendingPayments(),
-      expiryReconciliationService.reconcileRefunds(),
-    ]);
+    const paymentReconciliation =
+      await expiryReconciliationService.reconcilePendingPayments();
+    const expiry =
+      await expiryReconciliationService.expireOverdueReservations();
+    const refundReconciliation =
+      await expiryReconciliationService.reconcileRefunds();
     return {
       skipped: false,
       expiry,
