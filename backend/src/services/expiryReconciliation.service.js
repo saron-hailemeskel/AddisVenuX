@@ -159,6 +159,7 @@ const reconcileRefunds = async ({
     SELECT "id"
     FROM "Refund"
     WHERE "status" = 'PROCESSING'::"RefundStatus"
+      AND "needsManualReview" = false
       AND "updatedAt" <= (clock_timestamp() - (${staleSeconds} * interval '1 second'))
     ORDER BY "updatedAt" ASC
     LIMIT ${batchSize}

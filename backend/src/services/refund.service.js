@@ -247,22 +247,63 @@ const verifyAndReconcileRefund = async (refundId) => {
     return refundWithPayment;
   }
 
-  if (!refundWithPayment.providerReference) {
-    // Without a provider reference we cannot safely verify or resubmit automatically.
-    return refundWithPayment;
+  if (!refundWithPayment.providerReference && !refundWithPayment.merchantReference) {
+    return prisma.refund.update({
+      where: { id: refundId },
+      data: {
+        needsManualReview: true,
+        reconciliationNote:
+          "Missing both providerReference and merchantReference; manual review required.",
+      },
+      select: REFUND_SELECT,
+    });
   }
 
   const providerAdapter = getProvider(refundWithPayment.payment.provider);
-  const verification = await providerAdapter.verifyRefund({
-    providerReference: refundWithPayment.providerReference,
-  });
+  let verification;
+  try {
+    verification = await providerAdapter.verifyRefund({
+      providerReference: refundWithPayment.providerReference,
+      merchantReference: refundWithPayment.merchantReference,
+      txRef: refundWithPayment.payment.txRef,
+    });
+  } catch (err) {
+    if (!err?.isAmbiguous) {
+      return prisma.refund.update({
+        where: { id: refundId },
+        data: {
+          needsManualReview: true,
+          reconciliationNote:
+            err?.message ||
+            "Provider refund verification failed with non-ambiguous error; manual review required.",
+          ...(err?.rawResponse ? { rawResponse: err.rawResponse } : {}),
+        },
+        select: REFUND_SELECT,
+      });
+    }
+
+    return prisma.refund.update({
+      where: { id: refundId },
+      data: {
+        reconciliationNote:
+          err?.message || "Ambiguous refund verification error; will retry.",
+      },
+      select: REFUND_SELECT,
+    });
+  }
+
+  const resolvedProviderRef =
+    verification.providerReference || refundWithPayment.providerReference || null;
 
   if (verification.status === "SUCCEEDED") {
     const updated = await prisma.refund.updateMany({
       where: { id: refundId, status: "PROCESSING" },
       data: {
         status: "SUCCEEDED",
+        ...(resolvedProviderRef ? { providerReference: resolvedProviderRef } : {}),
         processedAt: new Date(),
+        needsManualReview: false,
+        reconciliationNote: null,
         rawResponse: verification.rawResponse ?? undefined,
       },
     });
@@ -274,12 +315,23 @@ const verifyAndReconcileRefund = async (refundId) => {
       where: { id: refundId, status: "PROCESSING" },
       data: {
         status: "FAILED",
+        ...(resolvedProviderRef ? { providerReference: resolvedProviderRef } : {}),
+        needsManualReview: false,
+        reconciliationNote: null,
         rawResponse: verification.rawResponse ?? undefined,
       },
     });
     if (updated.count === 1) {
       return prisma.refund.findUnique({ where: { id: refundId }, select: REFUND_SELECT });
     }
+  } else if (
+    verification.providerReference &&
+    !refundWithPayment.providerReference
+  ) {
+    await prisma.refund.updateMany({
+      where: { id: refundId, status: "PROCESSING", providerReference: null },
+      data: { providerReference: verification.providerReference },
+    });
   }
 
   return prisma.refund.findUnique({ where: { id: refundId }, select: REFUND_SELECT });
