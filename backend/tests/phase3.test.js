@@ -5,8 +5,36 @@ const http = require("node:http");
 const app = require("../src/app");
 const prisma = require("../src/config/prisma");
 const { verifyQrPayload } = require("../src/utils/qr");
-const { executeWithCodeCollisionRetry } = require("../src/services/order.service");
+const { executeWithCodeCollisionRetry, getOrderById } = require("../src/services/order.service");
+const paymentService = require("../src/services/payment.service");
 const tierService = require("../src/services/tier.service");
+
+const confirmReservedOrder = async (order) => {
+  const txRef = `TEST-TX-${order.id}`;
+  await prisma.payment.create({
+    data: {
+      orderId: order.id,
+      provider: "CHAPA",
+      txRef,
+      amount: order.totalAmount,
+      currency: order.currency || "ETB",
+      status: "PENDING",
+      expiresAt: order.expiresAt,
+    },
+  });
+  const result = await paymentService.applyVerifiedPaymentResult(txRef, {
+    status: "SUCCESS",
+    amount: String(order.totalAmount),
+    currency: order.currency || "ETB",
+    txRef,
+    providerReference: `CHAPA-REF-${order.id}`,
+    method: "telebirr",
+    paidAt: new Date(),
+    rawResponse: { status: "success" },
+  });
+  assert.equal(result.outcome, "CONFIRMED");
+  return getOrderById(order.userId, order.id);
+};
 const errorHandler = require("../src/middleware/errorHandler");
 const AppError = require("../src/utils/appError");
 
@@ -220,6 +248,9 @@ describe("Phase 3: Ticketing Engine, Concurrency & Digital Entry", () => {
   after(async () => {
     // Delete only records created by this test run in reverse FK dependency order.
     if (testEventIds.length > 0) {
+      await prisma.refund.deleteMany({ where: { payment: { order: { eventId: { in: testEventIds } } } } });
+      await prisma.webhookEvent.deleteMany({ where: { payment: { order: { eventId: { in: testEventIds } } } } });
+      await prisma.payment.deleteMany({ where: { order: { eventId: { in: testEventIds } } } });
       await prisma.ticket.deleteMany({ where: { eventId: { in: testEventIds } } });
       await prisma.order.deleteMany({ where: { eventId: { in: testEventIds } } });
       await prisma.ticketTier.deleteMany({ where: { eventId: { in: testEventIds } } });
@@ -444,11 +475,16 @@ describe("Phase 3: Ticketing Engine, Concurrency & Digital Entry", () => {
         },
       });
       assert.equal(orderRes.status, 201);
-      const order = orderRes.body.data.order;
-      assert.match(order.orderNumber, /^AVX-\d{4}-[0-9A-F]{16}$/);
-      assert.equal(Number(order.totalAmount), 2500);
+      const reservedOrder = orderRes.body.data.order;
+      assert.match(reservedOrder.orderNumber, /^AVX-\d{4}-[0-9A-F]{16}$/);
+      assert.equal(Number(reservedOrder.totalAmount), 2500);
+      assert.equal(reservedOrder.status, "PENDING");
+      assert.equal(reservedOrder.orderItems.length, 2);
+      assert.equal(reservedOrder.tickets.length, 0);
+
+      // Confirm via verified payment to issue tickets
+      const order = await confirmReservedOrder(reservedOrder);
       assert.equal(order.status, "CONFIRMED");
-      assert.equal(order.orderItems.length, 2);
       assert.equal(order.tickets.length, 3);
 
       // Verify QR signature & absence of PII in qrPayload
@@ -550,6 +586,7 @@ describe("Phase 3: Ticketing Engine, Concurrency & Digital Entry", () => {
         },
       });
       assert.equal(seedTinyOrder.status, 201);
+      await confirmReservedOrder(seedTinyOrder.body.data.order);
 
       const beforeReg = await prisma.ticketTier.findUnique({ where: { id: regularTier.id } });
       const beforeOrderCount = await prisma.order.count({ where: { eventId: publishedEventA.id } });
@@ -569,7 +606,12 @@ describe("Phase 3: Ticketing Engine, Concurrency & Digital Entry", () => {
 
       const afterReg = await prisma.ticketTier.findUnique({ where: { id: regularTier.id } });
       const afterOrderCount = await prisma.order.count({ where: { eventId: publishedEventA.id } });
-      assert.equal(afterReg.availableCapacity, beforeReg.availableCapacity);
+      assert.equal(afterReg.reservedCount, beforeReg.reservedCount);
+      assert.equal(afterReg.soldCount, beforeReg.soldCount);
+      assert.equal(
+        afterReg.totalCapacity - afterReg.reservedCount - afterReg.soldCount,
+        beforeReg.totalCapacity - beforeReg.reservedCount - beforeReg.soldCount
+      );
       assert.equal(afterOrderCount, beforeOrderCount);
 
       // Customer ownership enforcement on orders & tickets
@@ -602,9 +644,15 @@ describe("Phase 3: Ticketing Engine, Concurrency & Digital Entry", () => {
       assert.equal(ownTicket.status, 200);
       assert.equal(ownTicket.body.data.ticket.id, ticketId);
 
-      // PostgreSQL CHECK constraint defense-in-depth rejects negative capacity directly
+      // PostgreSQL CHECK constraints defense-in-depth reject invalid inventory counts directly
       await assert.rejects(
-        prisma.$executeRaw`UPDATE "TicketTier" SET "availableCapacity" = -1 WHERE "id" = ${regularTier.id}`
+        prisma.$executeRaw`UPDATE "TicketTier" SET "reservedCount" = -1 WHERE "id" = ${regularTier.id}`
+      );
+      await assert.rejects(
+        prisma.$executeRaw`UPDATE "TicketTier" SET "soldCount" = -1 WHERE "id" = ${regularTier.id}`
+      );
+      await assert.rejects(
+        prisma.$executeRaw`UPDATE "TicketTier" SET "reservedCount" = "totalCapacity" + 1 WHERE "id" = ${regularTier.id}`
       );
     });
   });
@@ -673,15 +721,16 @@ describe("Phase 3: Ticketing Engine, Concurrency & Digital Entry", () => {
         prisma.ticket.findMany({ where: { eventId: hotEvent.id } }),
       ]);
 
-      assert.equal(tierAfter.availableCapacity, 0);
+      assert.equal(tierAfter.reservedCount, 10);
+      assert.equal(tierAfter.soldCount, 0);
+      assert.equal(
+        tierAfter.totalCapacity - tierAfter.reservedCount - tierAfter.soldCount,
+        0
+      );
       assert.equal(tierAfter.status, "SOLD_OUT");
       assert.equal(ordersAfter.length, 10);
-      assert.equal(ticketsAfter.length, 10);
-
-      const uniqueCodes = new Set(ticketsAfter.map((t) => t.ticketCode));
-      const uniquePayloads = new Set(ticketsAfter.map((t) => t.qrPayload));
-      assert.equal(uniqueCodes.size, 10);
-      assert.equal(uniquePayloads.size, 10);
+      assert.ok(ordersAfter.every((o) => o.status === "PENDING"));
+      assert.equal(ticketsAfter.length, 0);
     });
   });
 
@@ -709,7 +758,8 @@ describe("Phase 3: Ticketing Engine, Concurrency & Digital Entry", () => {
           items: [{ ticketTierId: tier.id, quantity: 3 }],
         },
       });
-      [ticket1, ticket2, cancelledTicket] = orderRes.body.data.order.tickets;
+      const confirmedOrder = await confirmReservedOrder(orderRes.body.data.order);
+      [ticket1, ticket2, cancelledTicket] = confirmedOrder.tickets;
 
       await prisma.ticket.update({
         where: { id: cancelledTicket.id },
@@ -931,7 +981,8 @@ describe("Phase 3: Ticketing Engine, Concurrency & Digital Entry", () => {
           items: [{ ticketTierId: tier.id, quantity: 1 }],
         },
       });
-      const ticket = orderRes.body.data.order.tickets[0];
+      const confirmedOrder = await confirmReservedOrder(orderRes.body.data.order);
+      const ticket = confirmedOrder.tickets[0];
 
       // DRAFT rejection (set directly in DB to simulate ineligible state without bypassing API rules)
       await prisma.event.update({ where: { id: evt.id }, data: { status: "DRAFT" } });
@@ -1240,7 +1291,12 @@ describe("Phase 3: Ticketing Engine, Concurrency & Digital Entry", () => {
         prisma.order.count({ where: { eventId: event.id } }),
         prisma.ticket.count({ where: { eventId: event.id } }),
       ]);
-      assert.equal(tierAfter.availableCapacity, 5);
+      assert.equal(tierAfter.reservedCount, 0);
+      assert.equal(tierAfter.soldCount, 0);
+      assert.equal(
+        tierAfter.totalCapacity - tierAfter.reservedCount - tierAfter.soldCount,
+        5
+      );
       assert.equal(orderCount, 0);
       assert.equal(ticketCount, 0);
 
@@ -1308,7 +1364,8 @@ describe("Phase 3: Ticketing Engine, Concurrency & Digital Entry", () => {
         },
       });
       assert.equal(orderRes.status, 201);
-      const ticket = orderRes.body.data.order.tickets[0];
+      const confirmedOrder = await confirmReservedOrder(orderRes.body.data.order);
+      const ticket = confirmedOrder.tickets[0];
 
       const checkInRes = await runWithHeldLock(
         async (tx) => {
@@ -1632,7 +1689,8 @@ describe("Phase 3: Ticketing Engine, Concurrency & Digital Entry", () => {
         },
       });
       assert.equal(orderRes.status, 201);
-      const ticket = orderRes.body.data.order.tickets[0];
+      const confirmedOrder = await confirmReservedOrder(orderRes.body.data.order);
+      const ticket = confirmedOrder.tickets[0];
 
       const checkInRes = await runWithHeldLock(
         async (tx) => {

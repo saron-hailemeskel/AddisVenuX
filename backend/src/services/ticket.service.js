@@ -190,6 +190,7 @@ const validateAndCheckInTicket = async (
 
       // 7. Atomically transition ticket VALID -> USED inside the same transaction
       //    while the Event FOR SHARE lock remains held until commit.
+      //    Requires BOTH Event.status = PUBLISHED and parent Order.status = CONFIRMED.
       const updatedRows = await tx.$executeRaw`
         UPDATE "Ticket" AS t
         SET "status" = 'USED'::"TicketStatus",
@@ -205,6 +206,12 @@ const validateAndCheckInTicket = async (
             WHERE e."id" = t."eventId"
               AND e."status" = 'PUBLISHED'::"EventStatus"
           )
+          AND EXISTS (
+            SELECT 1
+            FROM "Order" AS o
+            WHERE o."id" = t."orderId"
+              AND o."status" = 'CONFIRMED'::"OrderStatus"
+          )
       `;
 
       if (updatedRows !== 1) {
@@ -217,11 +224,23 @@ const validateAndCheckInTicket = async (
             id: true,
             status: true,
             checkedInAt: true,
+            order: {
+              select: {
+                status: true,
+              },
+            },
           },
         });
 
         if (!existingTicket) {
           throw new AppError("Ticket not found.", 404);
+        }
+
+        if (existingTicket.order?.status !== "CONFIRMED") {
+          throw new AppError(
+            `Ticket belongs to an unconfirmed order (${existingTicket.order?.status || "UNKNOWN"}) and is not valid for entry.`,
+            400
+          );
         }
 
         if (existingTicket.status === "USED") {

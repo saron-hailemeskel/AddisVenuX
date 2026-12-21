@@ -47,12 +47,24 @@ const PUBLIC_EVENT_SELECT = {
       name: true,
       description: true,
       price: true,
-      availableCapacity: true,
+      totalCapacity: true,
+      reservedCount: true,
+      soldCount: true,
       maxPerOrder: true,
       status: true,
     },
   },
 };
+
+const serializePublicTier = ({ totalCapacity, reservedCount, soldCount, ...tier }) => ({
+  ...tier,
+  availableCapacity: totalCapacity - reservedCount - soldCount,
+});
+
+const serializePublicEvent = (event) => ({
+  ...event,
+  ticketTiers: event.ticketTiers.map(serializePublicTier),
+});
 
 const ORG_EVENT_SELECT = {
   id: true,
@@ -186,13 +198,15 @@ const getEventById = async (eventId, userId) => {
     throw new AppError("Event not found.", 404);
   }
 
+  const serializedEvent = serializePublicEvent(event);
+
   // Return private management counts only to members of the owning organization.
   if (!isOrgMember) {
-    const { _count, ...publicEvent } = event;
+    const { _count, ...publicEvent } = serializedEvent;
     return publicEvent;
   }
 
-  return event;
+  return serializedEvent;
 };
 
 const updateEvent = async (organizationId, eventId, payload) => {
@@ -467,7 +481,7 @@ const discoverPublicEvents = async (query) => {
     prisma.event.count({ where }),
   ]);
 
-  return { events, total, page, limit };
+  return { events: events.map(serializePublicEvent), total, page, limit };
 };
 
 module.exports = {

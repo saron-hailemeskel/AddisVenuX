@@ -738,7 +738,8 @@ describe("Phase 2: Multi-Tenancy, Organizations & Event Management", () => {
           name: "Standard Pass",
           price: 2500.0,
           totalCapacity: 50,
-          availableCapacity: 50,
+          reservedCount: 0,
+          soldCount: 0,
         },
       });
 

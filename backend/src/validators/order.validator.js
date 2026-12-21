@@ -16,6 +16,12 @@ const createOrderSchema = z.object({
     eventId: z
       .string({ error: "eventId is required" })
       .regex(UUID_REGEX, "Invalid eventId format"),
+    idempotencyKey: z
+      .string()
+      .trim()
+      .min(1, "idempotencyKey must not be empty")
+      .max(128, "idempotencyKey must not exceed 128 characters")
+      .optional(),
     items: z
       .array(
         z.object({

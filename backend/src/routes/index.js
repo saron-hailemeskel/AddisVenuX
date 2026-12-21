@@ -5,6 +5,8 @@ const organizationRoutes = require("./organization.routes");
 const eventRoutes = require("./event.routes");
 const orderRoutes = require("./order.routes");
 const ticketRoutes = require("./ticket.routes");
+const paymentRoutes = require("./payment.routes");
+const webhookRoutes = require("./webhook.routes");
 
 const router = express.Router();
 
@@ -26,5 +28,7 @@ router.use("/organizations", organizationRoutes);
 router.use("/events", eventRoutes);
 router.use("/orders", orderRoutes);
 router.use("/tickets", ticketRoutes);
+router.use("/payments", paymentRoutes);
+router.use("/webhooks", webhookRoutes);
 
 module.exports = router;
