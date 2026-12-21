@@ -219,6 +219,32 @@ const parseWebhookEvent = ({ rawBody, payload = {} }) => {
   };
 };
 
+const SETTLED_REFUND_STATUSES = new Set([
+  "success",
+  "succeeded",
+  "completed",
+  "refunded",
+]);
+const FAILED_REFUND_STATUSES = new Set([
+  "failed",
+  "rejected",
+  "cancelled",
+  "canceled",
+  "reversed",
+  "declined",
+]);
+
+const mapChapaRefundStatus = (rawStatus) => {
+  const normalized = String(rawStatus || "").trim().toLowerCase();
+  if (SETTLED_REFUND_STATUSES.has(normalized)) {
+    return "SUCCEEDED";
+  }
+  if (FAILED_REFUND_STATUSES.has(normalized)) {
+    return "FAILED";
+  }
+  return "PROCESSING";
+};
+
 const refundTransaction = async ({
   txRef,
   amount,
@@ -265,13 +291,13 @@ const refundTransaction = async ({
 
   // Never substitute merchantReference/refundReference for a missing provider reference.
   const providerRef = data?.data?.ref_id || data?.data?.reference || null;
-  const innerStatus = String(data?.data?.status || "").toLowerCase();
-  const isSettled = innerStatus === "succeeded" || innerStatus === "completed";
+  const rawStatus = data?.data?.status ?? "";
+  const status = mapChapaRefundStatus(rawStatus);
 
   return {
-    status: isSettled ? "SUCCEEDED" : "PROCESSING",
+    status,
     providerReference: providerRef,
-    failureReason: null,
+    failureReason: status === "FAILED" ? data?.message || `Chapa refund status: ${rawStatus}` : null,
     rawResponse: data,
   };
 };
@@ -307,13 +333,9 @@ const verifyRefund = async ({ providerReference, merchantReference }) => {
     );
   }
 
-  const rawStatus = String(data?.data?.status || data?.status || "").toLowerCase();
-  let status = "PROCESSING";
-  if (rawStatus === "success" || rawStatus === "succeeded" || rawStatus === "completed") {
-    status = "SUCCEEDED";
-  } else if (rawStatus === "failed" || rawStatus === "rejected") {
-    status = "FAILED";
-  }
+  // Read only inner refund data.status so outer envelope status ("success") is never treated as settled.
+  const rawStatus = data?.data?.status ?? "";
+  const status = mapChapaRefundStatus(rawStatus);
 
   return {
     status,
