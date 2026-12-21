@@ -200,8 +200,127 @@ const reconcileRefunds = async ({
   return summary;
 };
 
+/**
+ * Recovers WebhookEvent rows stuck in PROCESSING beyond staleSeconds
+ * (e.g., due to worker crash or timeout) by re-verifying the payment.
+ */
+const recoverStuckWebhooks = async ({
+  staleSeconds = env.WEBHOOK_STALE_SECONDS,
+  batchSize = 50,
+} = {}) => {
+  const stuckWebhooks = await prisma.$queryRaw`
+    SELECT "id", "paymentId", "payload"
+    FROM "WebhookEvent"
+    WHERE "status" = 'PROCESSING'::"WebhookStatus"
+      AND (
+        "processingStartedAt" IS NULL
+        OR "processingStartedAt" <= (clock_timestamp() - (${staleSeconds} * interval '1 second'))
+      )
+    ORDER BY COALESCE("processingStartedAt", "receivedAt") ASC
+    LIMIT ${batchSize}
+  `;
+
+  const summary = {
+    scannedCount: stuckWebhooks.length,
+    processed: 0,
+    failed: 0,
+    skipped: 0,
+    errors: [],
+  };
+
+  for (const wh of stuckWebhooks) {
+    try {
+      const claimed = await prisma.$executeRaw`
+        UPDATE "WebhookEvent"
+        SET "attemptCount" = "attemptCount" + 1,
+            "processingStartedAt" = clock_timestamp()
+        WHERE "id" = ${wh.id}
+          AND "status" = 'PROCESSING'::"WebhookStatus"
+          AND (
+            "processingStartedAt" IS NULL
+            OR "processingStartedAt" <= (clock_timestamp() - (${staleSeconds} * interval '1 second'))
+          )
+      `;
+
+      if (claimed !== 1) {
+        summary.skipped += 1;
+        continue;
+      }
+
+      let txRef = wh.payload?.tx_ref || null;
+      let resolvedPaymentId = wh.paymentId || null;
+
+      if (!txRef && resolvedPaymentId) {
+        const linkedPayment = await prisma.payment.findUnique({
+          where: { id: resolvedPaymentId },
+          select: { txRef: true },
+        });
+        txRef = linkedPayment?.txRef || null;
+      }
+
+      if (!txRef) {
+        await prisma.webhookEvent.update({
+          where: { id: wh.id },
+          data: {
+            status: "FAILED",
+            processingStartedAt: null,
+            lastError: "Recovered stuck webhook is missing tx_ref.",
+          },
+        });
+        summary.failed += 1;
+        continue;
+      }
+
+      const result = await paymentService.verifyPaymentByTxRef(txRef);
+      if (result.outcome === "PENDING") {
+        await prisma.webhookEvent.update({
+          where: { id: wh.id },
+          data: {
+            ...(result.payment?.id ? { paymentId: result.payment.id } : {}),
+            status: "FAILED",
+            processingStartedAt: null,
+            lastError: "Payment transaction is still PENDING at provider.",
+          },
+        });
+        summary.failed += 1;
+        continue;
+      }
+
+      await prisma.webhookEvent.update({
+        where: { id: wh.id },
+        data: {
+          ...(result.payment?.id ? { paymentId: result.payment.id } : {}),
+          status: "PROCESSED",
+          processingStartedAt: null,
+          lastError: null,
+          processedAt: new Date(),
+        },
+      });
+      summary.processed += 1;
+    } catch (err) {
+      try {
+        await prisma.webhookEvent.update({
+          where: { id: wh.id },
+          data: {
+            status: "FAILED",
+            processingStartedAt: null,
+            lastError: err.message || "Stuck webhook recovery failed.",
+          },
+        });
+      } catch {
+        // Best-effort status update
+      }
+      summary.failed += 1;
+      summary.errors.push({ webhookEventId: wh.id, message: err.message });
+    }
+  }
+
+  return summary;
+};
+
 module.exports = {
   expireOverdueReservations,
   reconcilePendingPayments,
   reconcileRefunds,
+  recoverStuckWebhooks,
 };

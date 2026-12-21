@@ -26,6 +26,8 @@ const runMaintenanceCycle = async () => {
   }
 
   inFlightCycle = (async () => {
+    const webhookRecovery =
+      await expiryReconciliationService.recoverStuckWebhooks();
     const paymentReconciliation =
       await expiryReconciliationService.reconcilePendingPayments();
     const expiry =
@@ -34,6 +36,7 @@ const runMaintenanceCycle = async () => {
       await expiryReconciliationService.reconcileRefunds();
     return {
       skipped: false,
+      webhookRecovery,
       expiry,
       paymentReconciliation,
       refundReconciliation,
