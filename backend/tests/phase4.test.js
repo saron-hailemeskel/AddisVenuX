@@ -809,10 +809,11 @@ describe("Phase 4: Reservations, Idempotency, Payments, Webhooks, Refunds & Expi
       assert.equal(soldOutTier.status, "SOLD_OUT");
       assert.equal(soldOutTier.reservedCount, 2);
 
-      // Make order overdue
+      // Make order overdue (past both expiresAt and paymentAcceptUntil)
+      const pastDeadline = new Date(Date.now() - 10000);
       await prisma.order.update({
         where: { id: expOrder.id },
-        data: { expiresAt: new Date(Date.now() - 10000) },
+        data: { expiresAt: pastDeadline, paymentAcceptUntil: pastDeadline },
       });
 
       const exp1 = await expireOverdueReservations();
